@@ -3,6 +3,16 @@
     <channel>
         <title>MacCore</title>
         <item>
+            <title>0.3.0</title>
+            <pubDate>Sat, 19 Dec 2026 09:34:22 +0900</pubDate>
+            <description><![CDATA[<ul><li>앱별 음량을 0~200%로 조절하고 설정을 저장합니다. macOS 14.2 이상에서 지원합니다.</li><li>사이드 패널에 창을 숨기고 가장자리에서 다시 꺼낼 수 있습니다.</li><li>타이머와 포모도로를 동시에 실행할 수 있습니다.</li><li>음악 바, 타이머 눈금, 중복 이미지 처리 성능을 개선했습니다.</li></ul>]]></description>
+            <sparkle:version>3</sparkle:version>
+            <sparkle:shortVersionString>0.3.0</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+            <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+            <enclosure url="https://github.com/jmh0106/MacCore/releases/download/v0.3.0/MacCore-0.3.0-arm64.dmg" length="2301559" type="application/octet-stream" sparkle:edSignature="7Dmf61pVck4LKWaVhtu1heTKjSDIRuWtliqMg0O+4l8S6zO8UY29/j2gOFuNx74iRA+yOx6mtc4++Db5BVZ4AA=="/>
+        </item>
+        <item>
             <title>0.2.0</title>
             <pubDate>Tue, 10 Nov 2026 15:56:59 +0900</pubDate>
             <sparkle:version>2</sparkle:version>
