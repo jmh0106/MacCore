@@ -2,6 +2,35 @@ import Foundation
 import CoreGraphics
 import Darwin
 
+struct NotificationDelivery {
+    // Retain only opaque, process-local identities, never titles or bodies.
+    private var recent = Set<Int>()
+    private var order: [Int] = []
+
+    static func isHistoryMarker(_ value: String) -> Bool {
+        switch value {
+        case "AXShowHistoryButton", "AXNotificationListItems", "notificationHistoryHeader",
+             "notificationGroupHeader", "historyHeader", "moreNotifications": true
+        default: false
+        }
+    }
+
+    mutating func shouldRead(_ identity: Int, baseline: Bool, region: Int, historyRegions: Set<Int>) -> Bool {
+        guard !recent.contains(identity) else { return false }
+        if baseline || historyRegions.contains(0) || historyRegions.contains(region) {
+            remember(identity)
+            return false
+        }
+        return true
+    }
+
+    mutating func remember(_ identity: Int) {
+        guard recent.insert(identity).inserted else { return }
+        order.append(identity)
+        if order.count > 512 { recent.remove(order.removeFirst()) }
+    }
+}
+
 enum AICompletionClassifier {
     static func normalizedProvider(_ value: String) -> String? {
         let value = value.lowercased()
@@ -116,6 +145,147 @@ enum NowPlayingTiming {
     }
 }
 
+enum SidebarMode: String {
+    case off, left, right, both
+
+    func allows(_ edge: SidebarEdge) -> Bool {
+        self == .both || (edge == .left ? self == .left : self == .right)
+    }
+
+    func edge(at point: CGPoint, on screen: CGRect) -> SidebarEdge? {
+        let side: SidebarEdge = point.x < screen.midX ? .left : .right
+        return allows(side) ? side : nil
+    }
+}
+
+enum SidebarEdge {
+    case left, right
+
+    var opposite: SidebarEdge { self == .left ? .right : .left }
+
+    enum Depth {
+        case shadow, pixel, point
+    }
+
+    struct Parking {
+        let side: SidebarEdge
+        let origin: CGPoint
+        let slideEnd: CGPoint
+    }
+
+    // A left parking coordinate depends on window width. A right one stays fixed
+    // even when an app adjusts its width after the user releases the title bar.
+    func parking(for target: CGRect, in screen: CGRect, scale: CGFloat, others: [CGRect],
+                 preferred: SidebarEdge?, depth: Depth) -> Parking? {
+        // Keep the whole animation within the range accepted by ordinary windows.
+        // Only the last write may request extra clearance for the shadow.
+        guard let local = parkedFrame(for: target, in: screen, scale: scale, others: others,
+                                      depth: self == .left ? .point : .pixel) else { return nil }
+        let side = preferred ?? .right
+        if side != self, let alternate = side.parkedFrame(for: target, in: screen, scale: scale, others: others, depth: depth) {
+            // Don't cross the window owner's position constraint during interpolation.
+            // The final frame is written directly to the offscreen destination.
+            let inset = min(32, target.width / 4)
+            let x = self == .left ? screen.minX - target.width + inset : screen.maxX - inset
+            return Parking(side: side, origin: alternate.origin, slideEnd: CGPoint(x: x, y: local.minY))
+        }
+        let destination = parkedFrame(for: target, in: screen, scale: scale, others: others, depth: depth)
+        return Parking(side: self, origin: destination?.origin ?? local.origin, slideEnd: local.origin)
+    }
+
+    static let shadowClearance: CGFloat = 96
+
+    static func registrationDistance(scale: CGFloat) -> CGFloat {
+        128 / max(1, scale)
+    }
+
+    func screen(at point: CGPoint, in screens: [CGRect], tolerance: CGFloat = 1) -> CGRect? {
+        for frame in screens {
+            let boundary = self == .left ? frame.minX : frame.maxX
+            guard abs(point.x - boundary) <= tolerance,
+                  point.x >= frame.minX, point.x <= frame.maxX,
+                  point.y >= frame.minY + 48, point.y <= frame.maxY - 48 else { continue }
+            // Only a physical edge can be pushed. Ignore seams between displays.
+            let beyond = CGPoint(x: boundary + (self == .left ? -1 : 1), y: point.y)
+            if !screens.contains(where: { $0.contains(beyond) }) { return frame }
+        }
+        return nil
+    }
+
+    func matchesDrag(from start: CGPoint, to end: CGPoint, initial: CGRect, current: CGRect) -> Bool {
+        let direction: CGFloat = self == .left ? -1 : 1
+        let dx = end.x - start.x
+        let moved = current.minX - initial.minX
+        return dx * direction >= 16 && moved * direction >= 10
+            && abs(moved - dx) <= 32 && abs(current.width - initial.width) <= 2
+            && abs(current.height - initial.height) <= 2
+    }
+
+    // AX coordinates increase downwards. Keep the title bar accessible for oversized windows.
+    func revealedFrame(size: CGSize, in visible: CGRect, atTop: Bool) -> CGRect {
+        let x = self == .left ? visible.minX : visible.maxX - size.width
+        let y = atTop ? visible.minY : max(visible.minY, visible.maxY - size.height)
+        return CGRect(origin: CGPoint(x: x, y: y), size: size)
+    }
+
+    // Use the physical screen boundary, even when a side Dock reduces the usable width.
+    func parkedFrame(for target: CGRect, in screen: CGRect, scale: CGFloat, others: [CGRect], depth: Depth) -> CGRect? {
+        guard !target.isEmpty else { return nil }
+        let inset = depth == .point ? 1 : 1 / max(1, scale)
+        var parked = target
+        parked.origin.x = self == .left ? screen.minX - target.width + inset : screen.maxX - inset
+        if depth == .point { parked.origin.x.round(.down) }
+        guard !others.contains(where: { $0.intersects(parked) }) else { return nil }
+        if depth == .shadow {
+            let offset = (Self.shadowClearance + inset) * (self == .left ? -1 : 1)
+            let distant = parked.offsetBy(dx: offset, dy: 0)
+            let path = parked.union(distant).insetBy(dx: -Self.shadowClearance, dy: 0)
+            if !others.contains(where: { $0.intersects(path) }) { return distant }
+        }
+        return parked
+    }
+
+    func gap(from actual: CGRect, in screen: CGRect) -> CGFloat {
+        self == .left ? screen.minX - actual.maxX : actual.minX - screen.maxX
+    }
+
+    func isParked(_ actual: CGRect, in screen: CGRect, others: [CGRect]) -> Bool {
+        // A window clamped to the edge is still hidden. AX can round a pixel to a full point.
+        return !actual.isEmpty && gap(from: actual, in: screen) >= -1
+            && actual.maxY > screen.minY && actual.minY < screen.maxY
+            && !others.contains(where: { $0.intersects(actual) })
+    }
+}
+
+struct SidebarPush {
+    private var contact: CGRect?
+    private var side: SidebarEdge?
+    private var arrivedAt: TimeInterval = 0
+    private var lastPush: TimeInterval = 0
+    private var distance: CGFloat = 0
+
+    mutating func update(screen: CGRect?, edge: SidebarEdge, outward: CGFloat, vertical: CGFloat, at time: TimeInterval) -> Bool {
+        // The motion that first reaches the edge does not count towards the push.
+        guard let screen, contact == screen, side == edge else {
+            contact = screen
+            side = edge
+            arrivedAt = time
+            distance = 0
+            return false
+        }
+        if time - lastPush > 0.2 { distance = 0 }
+        guard outward > 0, outward >= abs(vertical) else {
+            if outward < 0 || abs(vertical) > 1 { distance = 0 }
+            return false
+        }
+        lastPush = time
+        distance += outward
+        guard distance >= 18, time - arrivedAt >= 0.04 else { return false }
+        self = SidebarPush()
+        return true
+    }
+}
+
 struct FileDragActivation {
     private var idleChangeCount: Int
     private(set) var active = false
@@ -140,18 +310,27 @@ struct FileDragActivation {
 }
 
 enum OverlayLayout {
+    static func sidebarFrame(edge: SidebarEdge, pointerY: CGFloat, visible: CGRect, size: CGSize) -> CGRect {
+        let bounds = visible.insetBy(dx: 8, dy: 8)
+        let width = min(size.width, bounds.width)
+        let height = min(size.height, bounds.height)
+        let x = edge == .left ? bounds.minX : bounds.maxX - width
+        let y = min(max(bounds.minY, (pointerY - height / 2).rounded()), bounds.maxY - height)
+        return CGRect(x: x, y: y, width: width, height: height)
+    }
+
     static func fileDragActivationFrame(screen: CGRect, compactWidth: CGFloat) -> CGRect {
         let width = min(screen.width, max(360, compactWidth + 120))
         return CGRect(x: screen.midX - width / 2, y: screen.maxY - 180, width: width, height: 180)
     }
 
-    static func compactSize(menuBarHeight: CGFloat, music: Bool, timer: Bool, noticeWidth: CGFloat?, hovered: Bool) -> CGSize {
+    static func compactSize(menuBarHeight: CGFloat, music: Bool, timer: Bool, noticeWidth: CGFloat?) -> CGSize {
         guard music || timer || noticeWidth != nil else { return CGSize(width: 44, height: menuBarHeight) }
         if noticeWidth != nil && (music || timer) {
-            return CGSize(width: music ? 272 : 240, height: max(30, menuBarHeight) * 2 + 1 + (hovered ? 6 : 0))
+            return CGSize(width: music ? 272 : 240, height: max(30, menuBarHeight) * 2 + 1)
         }
         let width = noticeWidth ?? (timer ? 152 : 272)
-        return CGSize(width: width + (hovered ? 18 : 0), height: max(30, menuBarHeight) + (hovered ? 6 : 0))
+        return CGSize(width: width, height: max(30, menuBarHeight))
     }
 
     static func surfaceFrame(canvasWidth: CGFloat, size: CGSize, topInset: CGFloat) -> CGRect {
@@ -185,10 +364,17 @@ struct CPUSample {
     let idle: UInt32
     let nice: UInt32
 
+    func breakdown(since previous: CPUSample) -> (user: Double, system: Double, idle: Double)? {
+        let userTicks = Double(user &- previous.user) + Double(nice &- previous.nice)
+        let kernel = Double(system &- previous.system)
+        let waiting = Double(idle &- previous.idle)
+        let total = userTicks + kernel + waiting
+        guard total > 0 else { return nil }
+        return (userTicks / total, kernel / total, waiting / total)
+    }
+
     func utilization(since previous: CPUSample) -> Double? {
-        let busy = Double(user &- previous.user) + Double(system &- previous.system) + Double(nice &- previous.nice)
-        let total = busy + Double(idle &- previous.idle)
-        return total > 0 ? min(1, max(0, busy / total)) : nil
+        breakdown(since: previous).map { min(1, $0.user + $0.system) }
     }
 }
 
@@ -206,8 +392,21 @@ struct NetworkSample {
     }
 }
 
-func byteString(_ bytes: Int64) -> String {
-    ByteCountFormatter.string(fromByteCount: max(0, bytes), countStyle: .memory)
+struct ReportedDiskCapacity {
+    let total: Int64
+    let available: Int64
+    var used: Int64 { total - available }
+    var fractionUsed: Double { Double(used) / Double(total) }
+
+    init?(total: Int64, available: Int64) {
+        guard total > 0, (0...total).contains(available) else { return nil }
+        self.total = total
+        self.available = available
+    }
+
+    static func formatted(_ bytes: Int64?) -> String {
+        bytes.map { String(format: "%.1f GB", Double($0) / 1_000_000_000) } ?? "—"
+    }
 }
 
 func speedString(_ bytes: Double?) -> String {

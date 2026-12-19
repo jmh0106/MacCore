@@ -1,14 +1,31 @@
 import Foundation
 import Combine
 
+struct UsageReading<Value> {
+    private(set) var value: Value?
+    private(set) var updatedAt: Date?
+    private(set) var failure: String?
+    var isStale: Bool { updatedAt != nil && failure != nil }
+
+    mutating func received(_ value: Value, at date: Date = Date()) {
+        self.value = value
+        updatedAt = date
+        failure = nil
+    }
+
+    mutating func failed(_ message: String) {
+        failure = message
+    }
+}
+
 @MainActor
 final class AIUsageStore: ObservableObject {
-    @Published var codex: CodexUsageReader.Usage?
-    @Published var codexStatus = "불러오는 중"
-    @Published var antigravity: [AntigravityUsageReader.Quota] = []
-    @Published var antigravityStatus = "불러오는 중"
+    @Published private(set) var codex = UsageReading<CodexUsageReader.Usage>()
+    @Published private(set) var antigravity = UsageReading<[AntigravityUsageReader.Quota]>()
     @Published private(set) var isRefreshing = false
     private var timer: Timer?
+
+    deinit { timer?.invalidate() }
 
     func start() {
         guard timer == nil else { return }
@@ -26,10 +43,14 @@ final class AIUsageStore: ObservableObject {
         isRefreshing = true
         Task {
             defer { isRefreshing = false }
-            do { codex = try await CodexUsageReader.read(); codexStatus = "" }
-            catch { codexStatus = (error as? LocalizedError)?.errorDescription ?? "Codex 사용량을 가져오지 못함" }
-            do { antigravity = try await AntigravityUsageReader.read(); antigravityStatus = "" }
-            catch { antigravityStatus = (error as? LocalizedError)?.errorDescription ?? "Antigravity 사용량을 가져오지 못함" }
+            do {
+                let reading = try await CodexUsageReader.read()
+                codex.received(reading)
+            } catch { codex.failed((error as? LocalizedError)?.errorDescription ?? "Codex 한도를 가져오지 못함") }
+            do {
+                let reading = try await AntigravityUsageReader.read()
+                antigravity.received(reading)
+            } catch { antigravity.failed((error as? LocalizedError)?.errorDescription ?? "Antigravity 한도를 가져오지 못함") }
         }
     }
 }
@@ -95,7 +116,7 @@ enum CodexUsageReader {
         }
 
         try send(["method": "initialize", "id": 1, "params": [
-            "clientInfo": ["name": "MacCore", "title": "MacCore", "version": Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.2.0"],
+            "clientInfo": ["name": "MacCore", "title": "MacCore", "version": Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.3.0"],
             "capabilities": ["experimentalApi": true]
         ]], to: input)
         _ = try response(id: 1, from: output)

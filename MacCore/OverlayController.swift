@@ -22,9 +22,10 @@ private final class TrackingHost: NSHostingView<OverlayView> {
         if let tracking { removeTrackingArea(tracking) }
         let model = rootView.model
         let active = model.expanded || model.compactMusic || model.compactTimer || model.islandNotice != nil
-        let rect = active ? bounds : NSRect(x: (bounds.width - 76) / 2,
-                                            y: max(0, bounds.height - model.menuBarHeight),
-                                            width: 76, height: min(bounds.height, 24))
+        let idleTrackingHeight = min(bounds.height, max(32, model.menuBarHeight + 8))
+        let rect = active ? bounds : NSRect(x: bounds.midX - 50,
+                                            y: isFlipped ? bounds.minY : bounds.maxY - idleTrackingHeight,
+                                            width: 100, height: idleTrackingHeight)
         var options: NSTrackingArea.Options = [.activeAlways, .mouseEnteredAndExited]
         if active { options.insert(.inVisibleRect) }
         let area = NSTrackingArea(rect: rect, options: options, owner: self)
@@ -40,7 +41,6 @@ private final class TrackingHost: NSHostingView<OverlayView> {
 final class OverlayController {
     private let model: AppModel
     private let panel: DotPanel
-    private var openWork: DispatchWorkItem?
     private var closeWork: DispatchWorkItem?
     private var resizeWork: DispatchWorkItem?
     private var subscriptions = Set<AnyCancellable>()
@@ -71,6 +71,10 @@ final class OverlayController {
         panel.contentView = host
         model.revealOverlay = { [weak self] in self?.open(); self?.scheduleClose(after: 5) }
         model.revealTool = { [weak self] tab in self?.open(preferredTab: tab) }
+        model.focusClipboardSearch = { [weak self] in
+            guard let self, self.model.expanded, self.model.tab == .clipboard, !self.model.dropChoiceActive else { return }
+            self.panel.makeKey()
+        }
         model.toggleOverlay = { [weak self] in self?.toggle() }
         model.closeOverlay = { [weak self] in self?.close() }
         model.$dotEnabled.combineLatest(model.$dotVisible).receive(on: RunLoop.main).sink { [weak self] _, _ in self?.reposition() }.store(in: &subscriptions)
@@ -78,19 +82,17 @@ final class OverlayController {
         model.$tab.dropFirst().receive(on: RunLoop.main).sink { [weak self] _ in self?.reposition(animated: true) }.store(in: &subscriptions)
         model.$dropChoiceActive.dropFirst().removeDuplicates().receive(on: RunLoop.main)
             .sink { [weak self] _ in self?.reposition(animated: true) }.store(in: &subscriptions)
-        model.$countdown.map(\.isRunning).removeDuplicates().dropFirst().receive(on: RunLoop.main).sink { [weak self] _ in self?.reposition(animated: true) }.store(in: &subscriptions)
+        model.$compactTimerMode.map { $0 != nil }.removeDuplicates().dropFirst().receive(on: RunLoop.main).sink { [weak self] _ in self?.reposition(animated: true) }.store(in: &subscriptions)
         model.$music.map { $0.playing && $0.hasTrack }.combineLatest(model.$musicConnected)
             .removeDuplicates { $0.0 == $1.0 && $0.1 == $1.1 }
             .receive(on: RunLoop.main).sink { [weak self] _, _ in self?.reposition(animated: true) }.store(in: &subscriptions)
         model.$toolContentHeights.removeDuplicates().dropFirst().receive(on: RunLoop.main)
             .sink { [weak self] _ in self?.reposition(animated: true) }.store(in: &subscriptions)
-        model.$islandHovered.removeDuplicates().dropFirst().receive(on: RunLoop.main)
-            .sink { [weak self] _ in self?.reposition(animated: true) }.store(in: &subscriptions)
         model.$islandNotice.map { $0?.id }.removeDuplicates().dropFirst().receive(on: RunLoop.main)
-            .sink { [weak self] _ in self?.openWork?.cancel(); self?.reposition(animated: true) }.store(in: &subscriptions)
+            .sink { [weak self] _ in self?.reposition(animated: true) }.store(in: &subscriptions)
         model.$tray.map(\.count).removeDuplicates().dropFirst().receive(on: RunLoop.main)
             .sink { [weak self] _ in self?.reposition(animated: true) }.store(in: &subscriptions)
-        model.$isPinned.dropFirst().receive(on: RunLoop.main).sink { [weak self] pinned in
+        model.$isPinned.removeDuplicates().dropFirst().receive(on: RunLoop.main).sink { [weak self] pinned in
             if !pinned { self?.scheduleClose(after: 0.65) }
         }.store(in: &subscriptions)
         NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification).sink { [weak self] _ in
@@ -148,7 +150,6 @@ final class OverlayController {
                               hasFiles: hasURL || hasPaths || hasPromise,
                               nearIsland: true) else { return }
         fileDragScreen = dragScreen
-        openWork?.cancel()
         closeWork?.cancel()
         model.tab = .files
         model.dropChoiceActive = true
@@ -183,7 +184,6 @@ final class OverlayController {
 
     func open(preferredTab: PanelTab? = nil) {
         guard sessionActive, model.dotVisible else { return }
-        openWork?.cancel()
         closeWork?.cancel()
         if let preferredTab { model.tab = preferredTab }
         guard !model.expanded else { return }
@@ -191,7 +191,7 @@ final class OverlayController {
         model.islandHovered = false
         model.hideMenuPanel()
         if preferredTab == nil {
-            if model.compactTimer { model.tab = .timer }
+            if let mode = model.compactTimerMode { model.tab = .timer; model.timers.timerMode = mode }
             else if model.compactMusic { model.tab = .music }
         }
         guard let screen else { return }
@@ -203,7 +203,6 @@ final class OverlayController {
     }
 
     func close() {
-        openWork?.cancel()
         closeWork?.cancel()
         fileDrag.dismiss(changeCount: NSPasteboard(name: .drag).changeCount)
         model.isPinned = false
@@ -223,26 +222,21 @@ final class OverlayController {
 
     private func pointerEntered() {
         closeWork?.cancel()
-        openWork?.cancel()
         guard NSEvent.pressedMouseButtons & 1 == 0 else { return }
         guard !model.expanded else { return }
-        if model.compactMusic || model.islandNotice != nil { model.islandHovered = true; return }
-        openWork?.cancel()
-        let work = DispatchWorkItem { [weak self] in self?.open() }
-        openWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2, execute: work)
+        model.islandHovered = true
     }
 
     private func pointerExited() {
-        openWork?.cancel()
         model.islandHovered = false
         scheduleClose(after: 0.65)
     }
 
     private func scheduleClose(after delay: TimeInterval) {
         closeWork?.cancel()
+        guard model.expanded else { return }
         let work = DispatchWorkItem { [weak self] in
-            guard let self, !self.model.isPinned else { return }
+            guard let self, self.model.expanded, !self.model.isPinned else { return }
             if self.fileDrag.active && NSEvent.pressedMouseButtons & 1 != 0 { return }
             if self.panel.frame.contains(NSEvent.mouseLocation) { return }
             self.close()
@@ -262,7 +256,6 @@ final class OverlayController {
     }
 
     func stop() {
-        openWork?.cancel()
         closeWork?.cancel()
         resizeWork?.cancel()
         if let outsideMonitor { NSEvent.removeMonitor(outsideMonitor) }

@@ -1,12 +1,23 @@
 import AppKit
 import IOKit.ps
+import SystemConfiguration
 
 struct SystemSnapshot {
     var cpu: Double?
+    var cpuParts: (user: Double, system: Double, idle: Double)?
+    var cpuHistory: [Double] = []
+    var appMemory: Int64?
+    var wiredMemory: Int64?
+    var compressedMemory: Int64?
+    var pressure: String?
+    var disk: ReportedDiskCapacity?
+    var networkName: String?
+    var localAddress: String?
+    var cycles: Int?
+    var capacity: Int?
+    var temperature: Double?
     var usedMemory: Int64?
     var totalMemory: Int64 = Int64(ProcessInfo.processInfo.physicalMemory)
-    var diskFree: Int64?
-    var diskTotal: Int64?
     var download: Double?
     var upload: Double?
     var battery: Int?
@@ -19,10 +30,21 @@ final class SystemMonitor {
     private var previousCPU: CPUSample?
     private var previousNetwork: NetworkSample?
 
-    func sample() -> SystemSnapshot {
+    private var history: [Double] = []
+    private var lastDetailTime: TimeInterval = -.infinity
+    private var details = SystemSnapshot()
+
+    func sample(detailed: Bool = false) -> SystemSnapshot {
         var value = SystemSnapshot()
         if let cpu = cpuSample() {
-            value.cpu = previousCPU.flatMap { cpu.utilization(since: $0) }
+            value.cpuParts = previousCPU.flatMap { cpu.breakdown(since: $0) }
+            if let parts = value.cpuParts {
+                let busy = min(1, parts.user + parts.system)
+                value.cpu = busy
+                history.append(busy)
+                if history.count > 45 { history.removeFirst() }
+            }
+            value.cpuHistory = history
             previousCPU = cpu
         }
         if let network = networkSample() {
@@ -44,13 +66,15 @@ final class SystemMonitor {
         if result == KERN_SUCCESS {
             var pageSize: vm_size_t = 0
             if host_page_size(host, &pageSize) == KERN_SUCCESS {
-                value.usedMemory = min(value.totalMemory,
-                    Int64(UInt64(vm.active_count) + UInt64(vm.wire_count) + UInt64(vm.compressor_page_count)) * Int64(pageSize))
+                // Active pages include file caches and omit inactive anonymous pages.
+                let app = max(0, Int64(vm.internal_page_count) - Int64(vm.purgeable_count)) * Int64(pageSize)
+                let wired = Int64(vm.wire_count) * Int64(pageSize)
+                let compressed = Int64(vm.compressor_page_count) * Int64(pageSize)
+                value.appMemory = app
+                value.wiredMemory = wired
+                value.compressedMemory = compressed
+                value.usedMemory = min(value.totalMemory, app + wired + compressed)
             }
-        }
-        if let disk = try? FileManager.default.attributesOfFileSystem(forPath: NSHomeDirectory()) {
-            value.diskFree = (disk[.systemFreeSize] as? NSNumber)?.int64Value
-            value.diskTotal = (disk[.systemSize] as? NSNumber)?.int64Value
         }
         if let info = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
            let sources = IOPSCopyPowerSourcesList(info)?.takeRetainedValue() as? [CFTypeRef] {
@@ -68,7 +92,61 @@ final class SystemMonitor {
                 }
             }
         }
+        if detailed {
+            var level: Int32 = 0
+            var length = MemoryLayout.size(ofValue: level)
+            if sysctlbyname("kern.memorystatus_vm_pressure_level", &level, &length, nil, 0) == 0 {
+                value.pressure = [1: "정상", 2: "주의", 4: "높음"][level]
+            }
+            let now = ProcessInfo.processInfo.systemUptime
+            if now - lastDetailTime >= 10 {
+                lastDetailTime = now
+                details = SystemSnapshot()
+                loadDetails()
+            }
+            value.networkName = details.networkName
+            value.localAddress = details.localAddress
+            value.disk = details.disk
+            value.cycles = details.cycles
+            value.capacity = details.capacity
+            value.temperature = details.temperature
+        }
         return value
+    }
+
+    private func loadDetails() {
+        let url = URL(fileURLWithPath: NSHomeDirectory())
+        if let volume = try? url.resourceValues(forKeys: [.volumeTotalCapacityKey, .volumeAvailableCapacityForImportantUsageKey]),
+           let total = volume.volumeTotalCapacity, let available = volume.volumeAvailableCapacityForImportantUsage {
+            details.disk = ReportedDiskCapacity(total: Int64(total), available: available)
+        }
+        if let primary = SCDynamicStoreCopyValue(nil, "State:/Network/Global/IPv4" as CFString) as? [String: Any],
+           let name = primary["PrimaryInterface"] as? String {
+            let key = "State:/Network/Interface/\(name)/IPv4" as CFString
+            let info = SCDynamicStoreCopyValue(nil, key) as? [String: Any]
+            details.localAddress = (info?["Addresses"] as? [String])?.first
+            let interfaces = SCNetworkInterfaceCopyAll() as? [SCNetworkInterface] ?? []
+            if let current = interfaces.first(where: { SCNetworkInterfaceGetBSDName($0) as String? == name }) {
+                details.networkName = SCNetworkInterfaceGetLocalizedDisplayName(current) as String?
+            }
+            if details.networkName == nil { details.networkName = name }
+        }
+        let battery = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSmartBattery"))
+        guard battery != IO_OBJECT_NULL else { return }
+        defer { IOObjectRelease(battery) }
+        func property(_ name: String) -> Any? {
+            IORegistryEntryCreateCFProperty(battery, name as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue()
+        }
+        let data = property("BatteryData") as? [String: Any]
+        details.cycles = property("CycleCount") as? Int
+        if let maximum = data?["FullChargeCapacity"] as? Double ?? property("AppleRawMaxCapacity") as? Double,
+           let design = data?["DesignCapacity"] as? Double ?? property("DesignCapacity") as? Double,
+           maximum > 0, design > 0 {
+            details.capacity = Int(min(100, (100 * maximum / design).rounded()))
+        }
+        if let temperature = property("Temperature") as? Double, (100...9000).contains(temperature) {
+            details.temperature = temperature / 100
+        }
     }
 
     private func cpuSample() -> CPUSample? {

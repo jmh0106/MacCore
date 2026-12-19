@@ -7,13 +7,14 @@
     <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
     <key>CFBundleName</key><string>MacCore</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleShortVersionString</key><string>0.2.0</string>
-    <key>CFBundleVersion</key><string>2</string>
+    <key>CFBundleShortVersionString</key><string>0.3.0</string>
+    <key>CFBundleVersion</key><string>3</string>
     <key>SUFeedURL</key><string>https://raw.githubusercontent.com/jmh0106/MacCore/main/appcast.xml</string>
     <key>SUPublicEDKey</key><string>HAw2CIK6L6QEeByIzCeLkHML84oBpYR1e4uzQ64M97s=</string>
     <key>LSMinimumSystemVersion</key><string>$(MACOSX_DEPLOYMENT_TARGET)</string>
     <key>LSUIElement</key><true/>
     <key>NSHighResolutionCapable</key><true/>
+    <key>NSAudioCaptureUsageDescription</key><string>선택한 앱의 음량과 출력 장치를 조절하기 위해 시스템 오디오를 실시간으로 처리합니다. 오디오는 저장하거나 전송하지 않습니다.</string>
     <key>NSScreenCaptureUsageDescription</key><string>사용자가 선택한 영역을 스크린샷으로 저장하고 트레이에서 복사·공유합니다.</string>
     <key>NSHumanReadableCopyright</key><string>MacCore</string>
 </dict></plist>

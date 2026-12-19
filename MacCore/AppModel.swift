@@ -3,7 +3,6 @@ import MediaRemoteAdapter
 import Combine
 import IOKit.pwr_mgt
 import UniformTypeIdentifiers
-import CryptoKit
 
 enum PanelTab: String, CaseIterable, Identifiable {
     case timer = "타이머", files = "파일", clipboard = "복사 기록", music = "음악"
@@ -18,11 +17,6 @@ enum PanelTab: String, CaseIterable, Identifiable {
     }
 }
 
-enum TimerMode: String, CaseIterable, Identifiable {
-    case timer = "타이머", stopwatch = "스톱워치", pomodoro = "포모도로"
-    var id: String { rawValue }
-}
-
 struct TrayFile: Identifiable {
     let id = UUID()
     let url: URL
@@ -30,109 +24,10 @@ struct TrayFile: Identifiable {
     var exists: Bool { FileManager.default.fileExists(atPath: url.path) }
 }
 
-struct ClipboardItem: Identifiable, Codable {
-    enum Payload: Codable { case text(String), textFile(URL, Int), image(Data), imageFile(URL, Int), files([URL]), filesFile(URL, Int) }
-    var id = UUID()
-    var date = Date()
-    var payload: Payload
-    let contentKey: Data
-    var pinned = false
-
-    init?(payload: Payload) {
-        self.payload = payload
-        var hash = SHA256()
-        switch payload {
-        case .text(let text):
-            hash.update(data: Data("text:".utf8))
-            hash.update(data: Data(text.precomposedStringWithCanonicalMapping.utf8))
-        case .files(let urls):
-            hash.update(data: Data("files:".utf8))
-            let paths = Set(urls.map { $0.standardizedFileURL.absoluteString }).sorted()
-            hash.update(data: Data(paths.joined(separator: "\0").utf8))
-        case .image(let data):
-            // Compare decoded pixels so PNG/TIFF copies of the same image share one record.
-            guard let decodedImage = NSImage(data: data) else { return nil }
-            if let image = decodedImage.cgImage(forProposedRect: nil, context: nil, hints: nil),
-               let space = CGColorSpace(name: CGColorSpace.sRGB),
-               let bitmap = CGContext(data: nil, width: image.width, height: image.height, bitsPerComponent: 8,
-                                      bytesPerRow: image.width * 4, space: space,
-                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue),
-               let pixels = bitmap.data {
-                bitmap.setBlendMode(.copy)
-                bitmap.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
-                hash.update(data: Data("image:rgba:\(image.width)x\(image.height):".utf8))
-                withExtendedLifetime(bitmap) {
-                    hash.update(bufferPointer: UnsafeRawBufferPointer(start: pixels, count: bitmap.bytesPerRow * image.height))
-                }
-            } else {
-                hash.update(data: Data("image:encoded:".utf8))
-                hash.update(data: data)
-            }
-        case .imageFile, .textFile, .filesFile:
-            return nil
-        }
-        contentKey = Data(hash.finalize())
-    }
-    var title: String {
-        switch payload {
-        case .text, .textFile: return String((text ?? "").prefix(160)).replacingOccurrences(of: "\n", with: " ")
-        case .image, .imageFile: return "복사한 이미지"
-        case .files, .filesFile: return (files ?? []).map(\.lastPathComponent).joined(separator: ", ")
-        }
-    }
-    var imageURL: URL? {
-        if case .imageFile(let url, _) = payload { return url }
-        return nil
-    }
-    var storedURL: URL? {
-        switch payload {
-        case .textFile(let url, _), .imageFile(let url, _), .filesFile(let url, _): url
-        default: nil
-        }
-    }
-    var text: String? {
-        switch payload {
-        case .text(let value): value
-        case .textFile(let url, _): try? String(contentsOf: url, encoding: .utf8)
-        default: nil
-        }
-    }
-    var files: [URL]? {
-        switch payload {
-        case .files(let urls): urls
-        case .filesFile(let url, _): (try? Data(contentsOf: url)).flatMap { try? JSONDecoder().decode([URL].self, from: $0) }
-        default: nil
-        }
-    }
-    var image: NSImage? {
-        switch payload {
-        case .image(let data): NSImage(data: data)
-        case .imageFile(let url, _): NSImage(contentsOf: url)
-        default: nil
-        }
-    }
-    var searchableText: String {
-        text ?? title
-    }
-    var symbol: String {
-        switch payload { case .text, .textFile: "text.alignleft"; case .image, .imageFile: "photo"; case .files, .filesFile: "doc.on.doc" }
-    }
-    var size: Int {
-        switch payload {
-        case .text(let text): text.utf8.count
-        case .textFile(_, let size), .filesFile(_, let size): size
-        case .image(let data): data.count
-        case .imageFile(_, let size): size
-        case .files(let urls): urls.reduce(0) { $0 + $1.absoluteString.utf8.count }
-        }
-    }
-    static let imageDirectory = FileManager.default.temporaryDirectory.appendingPathComponent("MacCore-Clipboard", isDirectory: true)
-}
-
 struct Favorite: Identifiable, Codable {
     var id = UUID()
     let url: URL
-    var name: String { url.deletingPathExtension().lastPathComponent }
+    var name: String { url.pathExtension.lowercased() == "app" ? url.deletingPathExtension().lastPathComponent : url.lastPathComponent }
 }
 
 struct IslandNotice: Identifiable {
@@ -143,6 +38,7 @@ struct IslandNotice: Identifiable {
     let symbol: String
     let kind: Kind
     var target: PanelTab?
+    var timerMode: TimerMode?
     var image: NSImage?
     var appBundleID: String?
     var sourceAppName: String?
@@ -198,43 +94,22 @@ final class AppModel: ObservableObject {
     }
     @Published var snapshot = SystemSnapshot()
     let aiUsage = AIUsageStore()
-    @Published var countdown = Countdown()
-    @Published var remaining: TimeInterval = 25 * 60
-    @Published var timerSeconds = 25 * 60
-    @Published var timerMode: TimerMode = .timer
-    @Published var stopwatchElapsed: TimeInterval = 0
-    @Published var stopwatchRunning = false
-    @Published var pomodoroOnBreak = false
-    @Published var pomodoroCycles = 0
-    @Published var pomodoroFocusMinutes = 25 {
-        didSet { UserDefaults.standard.set(pomodoroFocusMinutes, forKey: "pomodoroFocusMinutes") }
+    let mixer = AudioMixer()
+    @Published var menuVisible = false
+    var performanceVisible = false {
+        didSet {
+            if performanceVisible && !oldValue { refreshSnapshot() }
+        }
     }
-    @Published var pomodoroBreakMinutes = 5 {
-        didSet { UserDefaults.standard.set(pomodoroBreakMinutes, forKey: "pomodoroBreakMinutes") }
-    }
-    @Published var pomodoroSessionCount = 4 {
-        didSet { UserDefaults.standard.set(pomodoroSessionCount, forKey: "pomodoroSessionCount") }
-    }
+    let timers: TimerStore
+    @Published private(set) var compactTimerMode: TimerMode?
     @Published var menuBarHeight: CGFloat = 24
     @Published var screenTopInset: CGFloat = 0
     @Published var tray: [TrayFile] = []
-    @Published var clipboard: [ClipboardItem] = [] {
-        didSet {
-            if let clipboardDirectory {
-                guard clipboardStorageReady else { return }
-                do {
-                    try FileManager.default.createDirectory(at: clipboardDirectory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-                    try JSONEncoder().encode(clipboard).write(to: clipboardDirectory.appendingPathComponent("index.json"), options: .atomic)
-                } catch {
-                    notify("복사 기록을 저장하지 못했습니다")
-                    return
-                }
-            }
-            let retained = Set(clipboard.compactMap(\.storedURL))
-            for url in Set(oldValue.compactMap(\.storedURL)).subtracting(retained) {
-                try? FileManager.default.removeItem(at: url)
-            }
-        }
+    @Published private(set) var history: ClipboardHistory
+    var clipboard: [ClipboardItem] {
+        get { history.items }
+        set { history.replace(with: newValue) }
     }
     @Published var clipboardEnabled = false {
         didSet { clipboardPreferences.set(clipboardEnabled, forKey: "clipboardEnabled") }
@@ -261,6 +136,11 @@ final class AppModel: ObservableObject {
     @Published private(set) var alertSoundsMuted = false
     @Published var message: String?
     @Published var capturing = false
+    @Published var sidebarWindowCount = 0
+    var releaseSidebarWindows: () -> Void = {}
+    @Published var sidebarMode = SidebarMode(rawValue: UserDefaults.standard.string(forKey: "sidebarEdge") ?? "") ?? .both {
+        didSet { UserDefaults.standard.set(sidebarMode.rawValue, forKey: "sidebarEdge") }
+    }
     @Published var favorites: [Favorite] = []
     @Published var music = MusicState()
     @Published var musicConnected = false
@@ -280,16 +160,16 @@ final class AppModel: ObservableObject {
     var toggleOverlay: () -> Void = {}
     var revealOverlay: () -> Void = {}
     var revealTool: (PanelTab) -> Void = { _ in }
+    var focusClipboardSearch: () -> Void = {}
     var closeOverlay: () -> Void = {}
     var hideMenuPanel: () -> Void = {}
     var startKeyboardCleaning: () -> Void = {}
     var startMonitorCleaning: () -> Void = {}
-    var compactTimer: Bool { countdown.isRunning }
-    var pomodoroActive: Bool { countdownIsPomodoro }
+    var compactTimer: Bool { compactTimerMode != nil }
     var compactMusic: Bool { musicConnected && music.playing && music.hasTrack && !compactTimer }
     var compactSize: CGSize {
         OverlayLayout.compactSize(menuBarHeight: menuBarHeight, music: compactMusic, timer: compactTimer,
-                                  noticeWidth: islandNotice?.width, hovered: islandHovered)
+                                  noticeWidth: islandNotice?.width)
     }
     var overlayWindowSize: CGSize {
         if expanded { return expandedSize }
@@ -310,9 +190,6 @@ final class AppModel: ObservableObject {
         return CGSize(width: 360, height: (toolContentHeights[tab] ?? fallbackHeight) + screenTopInset)
     }
     private var timer: Timer?
-    private var stopwatchStartedAt: TimeInterval?
-    private var stopwatchAccumulated: TimeInterval = 0
-    private var countdownIsPomodoro = false
     private let monitor = SystemMonitor()
     private let fastInputSwitcher = FastInputSwitcher()
     private var ticks = 0
@@ -324,35 +201,20 @@ final class AppModel: ObservableObject {
     private var monitoringStarted = false
     private var feedbackActive = true
     private let clipboardPreferences: UserDefaults
-    private let clipboardDirectory: URL?
-    private var clipboardStorageReady = true
     private let screenshotMonitor = ScreenshotMonitor()
     private let notificationMonitor = NotificationMonitor()
     var mediaController: MediaController?
-    var musicTrack: TrackInfo.Payload?
 
     init(startMonitoring: Bool = true, clipboardPreferences: UserDefaults = .standard, clipboardDirectory: URL? = nil) {
         self.clipboardPreferences = clipboardPreferences
-        self.clipboardDirectory = clipboardDirectory ?? (startMonitoring ? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!.appendingPathComponent("MacCore/ClipboardHistory", isDirectory: true) : nil)
+        history = ClipboardHistory(directory: clipboardDirectory ?? (startMonitoring ? ClipboardHistory.directory : nil))
+        timers = TimerStore(preferences: startMonitoring ? .standard : nil)
         clipboardEnabled = clipboardPreferences.bool(forKey: "clipboardEnabled")
-        pomodoroFocusMinutes = min(180, max(1, UserDefaults.standard.object(forKey: "pomodoroFocusMinutes") as? Int ?? 25))
-        pomodoroBreakMinutes = min(30, max(1, UserDefaults.standard.object(forKey: "pomodoroBreakMinutes") as? Int ?? 5))
-        pomodoroSessionCount = min(12, max(1, UserDefaults.standard.object(forKey: "pomodoroSessionCount") as? Int ?? 4))
-        if let directory = self.clipboardDirectory {
-            let index = directory.appendingPathComponent("index.json")
-            if FileManager.default.fileExists(atPath: index.path) {
-                do {
-                    let saved = try JSONDecoder().decode([ClipboardItem].self, from: Data(contentsOf: index))
-                    clipboard = saved.filter { item in
-                        guard let url = item.storedURL, url.deletingLastPathComponent().standardizedFileURL == directory.standardizedFileURL,
-                              UUID(uuidString: url.lastPathComponent) != nil else { return false }
-                        return FileManager.default.fileExists(atPath: url.path)
-                    }
-                }
-                catch { clipboardStorageReady = false; message = "저장된 복사 기록을 읽지 못했습니다" }
-            }
+        timers.onChange = { [weak self] mode, finished, phase in
+            self?.timerChanged(mode: mode, finished: finished, phase: phase)
         }
         guard startMonitoring else { return }
+        mixer.start()
         fastInputSwitcher.onError = { [weak self] in self?.notify($0) }
         do {
             if UserDefaults.standard.bool(forKey: "fastInputEnabled") {
@@ -372,7 +234,7 @@ final class AppModel: ObservableObject {
             favorites = ["/System/Applications/System Settings.app", "/System/Library/CoreServices/Finder.app", NSHomeDirectory() + "/Downloads"]
                 .map { Favorite(url: URL(fileURLWithPath: $0)) }
         }
-        restoreTimer()
+        timers.start()
         snapshot = monitor.sample()
         let ticker = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.tick() }
@@ -380,53 +242,24 @@ final class AppModel: ObservableObject {
         ticker.tolerance = 0.05
         RunLoop.main.add(ticker, forMode: .common)
         timer = ticker
-        if countdown.isRunning { alignTimerTick() }
     }
 
     private func tick() {
         ticks += 1
         consumeAICompletionSignals()
-        let nextRemaining = countdown.remaining(at: ContinuousTime.now)
-        if remaining != nextRemaining { remaining = nextRemaining }
-        if stopwatchRunning, let stopwatchStartedAt {
-            stopwatchElapsed = stopwatchAccumulated + ContinuousTime.now - stopwatchStartedAt
-        }
-        if countdown.finishIfNeeded(at: ContinuousTime.now) {
-            persistTimer()
-            if soundEnabled { NSSound.beep() }
-            if countdownIsPomodoro {
-                let next = PomodoroCycle.next(isOnBreak: pomodoroOnBreak,
-                                              completedSessions: pomodoroCycles,
-                                              sessionCount: pomodoroSessionCount)
-                pomodoroOnBreak = next.isOnBreak
-                pomodoroCycles = next.completedSessions
-                if next.finished {
-                    finishPomodoro()
-                } else {
-                    let seconds = pomodoroOnBreak ? TimeInterval(pomodoroBreakMinutes * 60) : PomodoroCycle.focusDuration(minutes: pomodoroFocusMinutes)
-                    timerSeconds = Int(seconds)
-                    countdown.start(seconds: seconds, at: ContinuousTime.now)
-                    remaining = seconds
-                    persistTimer()
-                    showIslandNotice(IslandNotice(title: pomodoroOnBreak ? "휴식 시간" : "집중 시간", detail: "포모도로", symbol: "timer", kind: .system, target: .timer))
-                }
-            } else {
-                countdownIsPomodoro = false
-                tab = .timer
-                showIslandNotice(IslandNotice(title: "타이머 완료", detail: "타이머", symbol: "timer", kind: .system, target: .timer))
-            }
-        }
         if let awakeUntil, awakeUntil <= Date() { setAwake(false) }
         if fastInputEnabled && ticks % 5 == 0 { fastInputSwitcher.refreshKeyboards() }
-        if ticks % (expanded ? 2 : 5) == 0 {
-            let previous = snapshot
-            snapshot = monitor.sample()
-            if previous.onAC != snapshot.onAC, snapshot.battery != nil {
-                showIslandNotice(IslandNotice(title: snapshot.onAC ? "전원이 연결되었습니다" : "배터리를 사용합니다",
-                                              detail: "전원", symbol: "bolt.fill", kind: .power))
-            }
+        if performanceVisible || ticks % (expanded ? 2 : 5) == 0 { refreshSnapshot() }
+        if expanded && tab == .music { updateMusicPosition() }
+    }
+
+    private func refreshSnapshot() {
+        let previous = snapshot
+        snapshot = monitor.sample(detailed: performanceVisible)
+        if previous.onAC != snapshot.onAC, snapshot.battery != nil {
+            showIslandNotice(IslandNotice(title: snapshot.onAC ? "전원이 연결되었습니다" : "배터리를 사용합니다",
+                                          detail: "전원", symbol: "bolt.fill", kind: .power))
         }
-        updateMusicPosition()
     }
 
     func notify(_ text: String, reveal: Bool = false) {
@@ -477,6 +310,7 @@ final class AppModel: ObservableObject {
         guard let notice = islandNotice else { return }
         noticeWork?.cancel()
         islandNotice = nil
+        if let mode = notice.timerMode { timers.timerMode = mode }
         if let target = notice.target { revealTool(target) }
         else if let bundleID = notice.appBundleID, let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
             NSWorkspace.shared.open(url)
@@ -487,7 +321,10 @@ final class AppModel: ObservableObject {
         clipboardTimer?.invalidate()
         guard monitoringStarted, feedbackActive, clipboardEnabled || copyFeedbackEnabled else { clipboardTimer = nil; return }
         let poller = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.recordClipboard(source: NSWorkspace.shared.frontmostApplication?.bundleIdentifier) }
+            MainActor.assumeIsolated {
+                guard let self, NSPasteboard.general.changeCount != self.lastClipboardChange else { return }
+                self.recordClipboard(source: NSWorkspace.shared.frontmostApplication?.bundleIdentifier)
+            }
         }
         poller.tolerance = 0.05
         RunLoop.main.add(poller, forMode: .common)
@@ -549,102 +386,22 @@ final class AppModel: ObservableObject {
         else if notificationsEnabled || aiCompletionNotificationsEnabled { updateNotificationMonitoring() }
     }
 
-    func startTimer() {
-        countdownIsPomodoro = false
-        countdown.start(seconds: Double(timerSeconds), at: ContinuousTime.now)
-        remaining = countdown.remaining(at: ContinuousTime.now)
-        alignTimerTick()
-        persistTimer()
-    }
-    func selectTimerSeconds(_ value: Int) {
-        guard !countdown.isRunning else { return }
-        timerSeconds = min(86399, max(1, value))
-        let seconds = Double(timerSeconds)
-        countdown.restore(duration: seconds, remaining: seconds, running: false, at: ContinuousTime.now)
-        remaining = seconds
-        persistTimer()
-    }
-    func selectPomodoroFocusMinutes(_ value: Int) {
-        guard !pomodoroActive else { return }
-        pomodoroFocusMinutes = min(180, max(1, value))
-    }
-    func pauseTimer() { countdown.pause(at: ContinuousTime.now); remaining = countdown.paused; persistTimer() }
-    func resumeTimer() { countdown.resume(at: ContinuousTime.now); alignTimerTick(); persistTimer() }
-    func resetTimer() { countdownIsPomodoro = false; countdown.reset(); remaining = countdown.paused; persistTimer() }
-
-    func startPomodoro() {
-        if !countdownIsPomodoro && remaining <= 0 {
-            pomodoroCycles = 0
-            pomodoroOnBreak = false
+    private func timerChanged(mode: TimerMode?, finished: Bool, phase: TimerStore.PhaseChange?) {
+        if compactTimerMode != mode { compactTimerMode = mode }
+        guard finished || phase != nil else { return }
+        if soundEnabled { NSSound.beep() }
+        let title: String
+        switch phase {
+        case .rest: title = "휴식 시간"
+        case .focus: title = "집중 시간"
+        case .finished: title = "포모도로 완료"
+        case nil: title = "타이머 완료"
         }
-        countdownIsPomodoro = true
-        let seconds = pomodoroOnBreak ? TimeInterval(pomodoroBreakMinutes * 60) : PomodoroCycle.focusDuration(minutes: pomodoroFocusMinutes)
-        timerSeconds = Int(seconds)
-        countdown.start(seconds: seconds, at: ContinuousTime.now)
-        remaining = seconds
-        alignTimerTick()
-        persistTimer()
-    }
-    func resetPomodoro() {
-        countdownIsPomodoro = false
-        pomodoroOnBreak = false
-        pomodoroCycles = 0
-        let focusDuration = PomodoroCycle.focusDuration(minutes: pomodoroFocusMinutes)
-        countdown.restore(duration: focusDuration, remaining: focusDuration, running: false, at: ContinuousTime.now)
-        timerSeconds = Int(focusDuration)
-        remaining = countdown.paused
-        persistTimer()
-    }
-    private func finishPomodoro() {
-        countdownIsPomodoro = false
-        pomodoroOnBreak = false
-        remaining = 0
-        tab = .timer
-        showIslandNotice(IslandNotice(title: "포모도로 완료", detail: "\(pomodoroCycles)회 세션", symbol: "timer", kind: .system, target: .timer))
-    }
-    private func alignTimerTick() { timer?.fireDate = Date(timeIntervalSinceNow: 1) }
-    func startStopwatch() {
-        guard !stopwatchRunning else { return }
-        stopwatchStartedAt = ContinuousTime.now
-        stopwatchRunning = true
-    }
-    func pauseStopwatch() {
-        guard stopwatchRunning else { return }
-        stopwatchAccumulated += ContinuousTime.now - (stopwatchStartedAt ?? ContinuousTime.now)
-        stopwatchElapsed = stopwatchAccumulated
-        stopwatchStartedAt = nil
-        stopwatchRunning = false
-    }
-    func resetStopwatch() {
-        stopwatchStartedAt = nil
-        stopwatchAccumulated = 0
-        stopwatchElapsed = 0
-        stopwatchRunning = false
-    }
-
-    private func persistTimer() {
-        let defaults = UserDefaults.standard
-        defaults.set(countdown.duration, forKey: "timerDuration")
-        defaults.set(countdown.remaining(at: ContinuousTime.now), forKey: "timerRemaining")
-        if countdown.isRunning {
-            defaults.set(Date().addingTimeInterval(countdown.remaining(at: ContinuousTime.now)), forKey: "timerDeadline")
-        } else { defaults.removeObject(forKey: "timerDeadline") }
-    }
-
-    private func restoreTimer() {
-        let defaults = UserDefaults.standard
-        let duration = defaults.double(forKey: "timerDuration")
-        guard duration.isFinite, duration > 0, duration <= 24 * 3600 else { return }
-        timerSeconds = Int(duration)
-        if let deadline = defaults.object(forKey: "timerDeadline") as? Date {
-            let left = max(0, deadline.timeIntervalSinceNow)
-            countdown.restore(duration: duration, remaining: left, running: true, at: ContinuousTime.now)
-            if left == 0 { message = "앱이 닫힌 동안 타이머가 종료되었습니다" }
-        } else {
-            let left = min(duration, max(0, defaults.double(forKey: "timerRemaining")))
-            countdown.restore(duration: duration, remaining: left, running: false, at: ContinuousTime.now)
-        }
-        remaining = countdown.remaining(at: ContinuousTime.now)
+        let simultaneous = finished && phase != nil
+        let detail = phase == .finished ? "\(timers.pomodoroCycles)회 세션" : (phase == nil ? "타이머" : "포모도로")
+        showIslandNotice(IslandNotice(title: simultaneous ? "타이머 완료 · " + title : title, detail: detail,
+                                      symbol: "timer", kind: .system, target: .timer,
+                                      timerMode: phase == nil ? .timer : .pomodoro))
     }
 
     func setAwake(_ enabled: Bool) {
@@ -880,7 +637,7 @@ final class AppModel: ObservableObject {
             excludedApps: excludedApps, types: board.types?.map(\.rawValue) ?? []) else { return }
         if copyFeedbackEnabled { showCopyNotice() }
         guard clipboardEnabled else { return }
-        guard clipboardStorageReady else { notify("저장된 복사 기록을 읽지 못해 기록을 중지했습니다"); return }
+        guard history.canWrite else { notify("저장된 복사 기록을 읽지 못해 기록을 중지했습니다"); return }
         let payload: ClipboardItem.Payload
         if let urls = board.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL], !urls.isEmpty {
             payload = .files(urls)
@@ -889,45 +646,8 @@ final class AppModel: ObservableObject {
         }
         else if let text = board.string(forType: .string), !text.isEmpty, text.utf8.count <= 100_000 { payload = .text(text) }
         else { return }
-        guard let incoming = ClipboardItem(payload: payload) else { return }
-        let existing = clipboard.first { $0.contentKey == incoming.contentKey && $0.pinned }
-            ?? clipboard.first { $0.contentKey == incoming.contentKey }
-        var item = existing ?? incoming
-        if existing == nil {
-            do {
-                let directory = clipboardDirectory ?? ClipboardItem.imageDirectory
-                let data: Data
-                switch item.payload {
-                case .text(let text): data = Data(text.utf8)
-                case .image(let image): data = image
-                case .files(let urls): data = try JSONEncoder().encode(urls)
-                default: return
-                }
-                if clipboardDirectory != nil || item.image != nil {
-                    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-                    let url = directory.appendingPathComponent(UUID().uuidString)
-                    try data.write(to: url, options: .atomic)
-                    switch item.payload {
-                    case .text: item.payload = .textFile(url, data.count)
-                    case .image: item.payload = .imageFile(url, data.count)
-                    case .files: item.payload = .filesFile(url, data.count)
-                    default: break
-                    }
-                }
-            } catch { notify("복사 기록을 저장하지 못했습니다"); return }
-        }
-        item.date = Date()
-        var updated = clipboard.filter { $0.contentKey != incoming.contentKey }
-        updated.insert(item, at: 0)
-        updated.removeAll { !$0.pinned && $0.date < Date().addingTimeInterval(-7 * 86400) }
-        while updated.count > 100 || updated.reduce(0, { $0 + $1.size }) > 32 * 1024 * 1024 {
-            guard let index = updated.lastIndex(where: { !$0.pinned }) else { break }
-            updated.remove(at: index)
-        }
-        clipboard = updated
-        if existing == nil, let url = item.storedURL, !updated.contains(where: { $0.id == item.id }) {
-            try? FileManager.default.removeItem(at: url)
-        }
+        history.record(payload)
+        if let error = history.error, !expanded { notify(error) }
     }
 
     func copyClipboard(_ item: ClipboardItem) {
@@ -972,10 +692,11 @@ final class AppModel: ObservableObject {
     }
 
     func stop() {
+        mixer.stop()
         try? fastInputSwitcher.disable()
         setFeedbackActive(false)
         disconnectMusic()
-        persistTimer()
+        timers.stop()
         setAwake(false)
         timer?.invalidate()
         timer = nil

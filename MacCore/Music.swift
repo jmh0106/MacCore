@@ -8,6 +8,13 @@ struct MusicState {
     var sourceBundleID = ""
     var playing = false
     var position: Double = 0
+    private var elapsed: Double?
+    private var timestamp: Double?
+    private var rate: Double?
+    private var artworkKey: Int?
+    var currentPosition: Double {
+        NowPlayingTiming.position(elapsed: elapsed, timestamp: timestamp, rate: rate, playing: playing, duration: duration)
+    }
     var duration: Double = 0
     var trackID = ""
     var artwork: NSImage?
@@ -32,12 +39,36 @@ struct MusicState {
         playing = payload.isPlaying == true
         let seconds = (payload.durationMicros ?? 0) / 1_000_000
         duration = seconds.isFinite ? max(0, seconds) : 0
+        elapsed = payload.elapsedTimeMicros.map { $0 / 1_000_000 }
+        timestamp = payload.timestampEpochMicros.map { $0 / 1_000_000 }
+        rate = payload.playbackRate
+        position = currentPosition
         trackID = sourceBundleID + ":" + payload.uniqueIdentifier
         if let image = payload.artwork, image.size.width <= 4096, image.size.height <= 4096 {
-            artwork = image
-            artworkTint = previous?.trackID == trackID ? previous?.artworkTint : nil
-            if artworkTint == nil { artworkTint = Self.tint(from: image) }
+            artworkKey = payload.artworkDataBase64?.hashValue
+            if let previous, previous.trackID == trackID, artworkKey != nil, artworkKey == previous.artworkKey {
+                artwork = previous.artwork
+                artworkTint = previous.artworkTint
+            } else {
+                artwork = Self.preview(image)
+                artworkTint = artwork.flatMap(Self.tint)
+            }
         }
+    }
+
+    // The largest cover in the player is 58 pt. Keep only a small independent bitmap.
+    private static func preview(_ image: NSImage) -> NSImage? {
+        guard let source = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return nil }
+        let scale = min(1, 160 / CGFloat(max(source.width, source.height)))
+        let width = max(1, Int(CGFloat(source.width) * scale))
+        let height = max(1, Int(CGFloat(source.height) * scale))
+        guard let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
+                                      bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+        context.interpolationQuality = .medium
+        context.draw(source, in: CGRect(x: 0, y: 0, width: width, height: height))
+        guard let result = context.makeImage() else { return nil }
+        return NSImage(cgImage: result, size: NSSize(width: width, height: height))
     }
 
     private static func tint(from image: NSImage) -> NSColor? {
@@ -78,10 +109,8 @@ extension AppModel {
         controller.onTrackInfoReceived = { [weak self, weak controller] info in
             Task { @MainActor in
                 guard let self, let controller, self.mediaController === controller else { return }
-                self.musicBusy = false
-                self.musicTrack = info?.payload
+                if self.musicBusy { self.musicBusy = false }
                 self.music = info.map { MusicState(payload: $0.payload, previous: self.music) } ?? MusicState()
-                self.updateMusicPosition()
             }
         }
         controller.onListenerTerminated = { [weak self, weak controller] in
@@ -114,16 +143,13 @@ extension AppModel {
         mediaController?.onDecodingError = nil
         mediaController?.stopListening()
         mediaController = nil
-        musicTrack = nil
         music = MusicState()
     }
 
     func updateMusicPosition() {
-        guard musicConnected, music.hasTrack, let track = musicTrack else { return }
-        music.position = NowPlayingTiming.position(
-            elapsed: track.elapsedTimeMicros.map { $0 / 1_000_000 },
-            timestamp: track.timestampEpochMicros.map { $0 / 1_000_000 },
-            rate: track.playbackRate, playing: music.playing, duration: music.duration)
+        guard musicConnected, music.hasTrack, music.playing else { return }
+        let next = music.currentPosition
+        if next != music.position { music.position = next }
     }
 
     func musicCommand(_ command: String) {

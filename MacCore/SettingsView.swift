@@ -30,6 +30,22 @@ struct SettingsView: View {
                         Toggle("로그인할 때 MacCore 실행", isOn: Binding(get: { loginEnabled }, set: setLoginEnabled))
                         if let loginError { Text(loginError).font(.caption).foregroundStyle(.orange) }
                     }
+                    Section("화면 옆에 창 숨기기") {
+                        Picker("화면 가장자리", selection: $model.sidebarMode) {
+                            Text("끔").tag(SidebarMode.off)
+                            Text("왼쪽").tag(SidebarMode.left)
+                            Text("오른쪽").tag(SidebarMode.right)
+                            Text("양쪽").tag(SidebarMode.both)
+                        }.pickerStyle(.segmented)
+                        Text("창의 제목 막대를 화면 끝으로 끌고 가세요. 점선 아이콘 위에 포인터를 올려 주황색으로 바뀌면 놓으세요. 같은 쪽 끝을 밀면 창이 나오고, 포인터가 벗어나면 다시 숨습니다. 창을 안쪽으로 끌어 놓으면 등록이 해제됩니다.")
+                            .foregroundStyle(.secondary)
+                        if model.sidebarWindowCount > 0 {
+                            Button("등록한 창 모두 꺼내고 해제(\(model.sidebarWindowCount)개)", action: model.releaseSidebarWindows)
+                        }
+                        if !NotificationMonitor.hasAccess {
+                            Button("손쉬운 사용 권한 설정 열기", action: NotificationMonitor.openPermissionSettings)
+                        }
+                    }
                     Section("MacCore 정보") {
                         LabeledContent("지원", value: "M칩 Mac · macOS 14 이상")
                         LabeledContent("버전", value: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "알 수 없음")
@@ -45,7 +61,7 @@ struct SettingsView: View {
                     }
                     Section("열기와 닫기") {
                         LabeledContent("빠르게 열기", value: "Control + Option + Space")
-                        Text("검정 점은 마우스를 올리면 열립니다. 음악 바는 마우스를 올리면 살짝 커지고 클릭하면 상세 제어가 열립니다. 핀 버튼으로 패널을 고정할 수 있습니다.")
+                        Text("상단 섬을 클릭하면 도구가 열립니다. 파일을 끌어 섬 근처로 가져가면 AirDrop과 트레이가 나타납니다. 핀 버튼으로 패널을 고정할 수 있습니다.")
                             .foregroundStyle(.secondary)
                     }
                 case .overview:
@@ -62,7 +78,7 @@ struct SettingsView: View {
                         Toggle("타이머 완료 소리", isOn: $model.soundEnabled)
                     }
                     Section("타이머 유지") {
-                        Text("실행 중인 타이머는 MacCore를 다시 열어도 이어집니다. 시간 선택과 시작·일시 정지는 노치 패널에서 할 수 있습니다.")
+                        Text("타이머와 포모도로는 따로 실행되며 앱을 다시 열어도 이어집니다. 둘 다 실행하면 상단 섬에는 먼저 끝나는 타이머나 포모도로 구간이 표시됩니다.")
                             .foregroundStyle(.secondary)
                     }
                 case .files:
@@ -87,6 +103,7 @@ struct SettingsView: View {
                         Toggle("복사 기록 사용", isOn: Binding(get: { model.clipboardEnabled }, set: model.setClipboard))
                         Text("복사 기록은 이 Mac에 저장되어 앱을 다시 열어도 유지됩니다. 화면 잠금 중에는 기록을 멈춥니다.")
                             .foregroundStyle(.secondary)
+                        if let error = model.history.error { Text(error).font(.caption).foregroundStyle(.orange) }
                         Button("복사 기록 전체 삭제", role: .destructive) { model.clipboard.removeAll() }
                             .disabled(model.clipboard.isEmpty)
                     }
@@ -126,7 +143,7 @@ struct SettingsView: View {
                         Text("시스템 알림을 이동하거나 지우지는 않습니다.").font(.caption).foregroundStyle(.secondary)
                     }
                 case .favorites:
-                    Section("등록한 앱과 파일") {
+                    Section("등록한 앱, 폴더 및 파일") {
                         ForEach(model.favorites) { favorite in
                             HStack(spacing: 10) {
                                 Image(nsImage: NSWorkspace.shared.icon(forFile: favorite.url.path)).resizable().frame(width: 24, height: 24)
@@ -138,7 +155,7 @@ struct SettingsView: View {
                                 }.accessibilityLabel("\(favorite.name) 즐겨찾기에서 제거")
                             }
                         }
-                        Button("앱 또는 파일 추가…", action: model.addFavorite)
+                        Button("앱, 폴더 또는 파일 추가…", action: model.addFavorite)
                     }
                 }
             }

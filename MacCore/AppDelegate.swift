@@ -31,6 +31,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let updaterController = SPUStandardUpdaterController(startingUpdater: true, updaterDelegate: nil, userDriverDelegate: nil)
     private var model: AppModel!
     var overlay: OverlayController?
+    private var sidebar: SidebarController?
     private var statusItem: NSStatusItem!
     private let menuPanel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 340, height: 360), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
     private var menuOutsideMonitor: Any?
@@ -48,10 +49,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         model = AppModel()
         model.showSettings = { [weak self] in self?.showSettings() }
-        model.hideMenuPanel = { [weak self] in self?.menuPanel.orderOut(nil) }
+        model.hideMenuPanel = { [weak self] in self?.closeMenu() }
         model.startKeyboardCleaning = { [weak self] in self?.showCleaning(.keyboard) }
         model.startMonitorCleaning = { [weak self] in self?.showCleaning(.monitor) }
         overlay = OverlayController(model: model)
+        sidebar = SidebarController(model: model) { [weak self] in
+            self?.cleaningWindow == nil && self?.menuPanel.isVisible == false
+        }
         buildMenu()
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         statusItem.button?.image = NSImage(systemSymbolName: "circle.hexagongrid", accessibilityDescription: "MacCore")
@@ -67,22 +71,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let menuHost = NSHostingView(rootView: MenuPopoverView(model: model) { [weak self] height in
             guard let self, height.isFinite, height > 0, self.menuContentHeight != height else { return }
             self.menuContentHeight = height
-            if self.menuPanel.isVisible { self.positionMenuPanel(animated: true) }
+            if self.menuPanel.isVisible { self.positionMenuPanel() }
         })
         menuHost.sizingOptions = []
         menuPanel.contentView = menuHost
         menuOutsideMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
             guard let self, self.menuPanel.isVisible, !self.menuPanel.frame.contains(NSEvent.mouseLocation) else { return }
-            self.menuPanel.orderOut(nil)
+            self.closeMenu()
         }
         menuLocalMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .keyDown]) { [weak self] event in
             guard let self, self.menuPanel.isVisible else { return event }
-            if event.type == .keyDown, event.keyCode == 53 { self.menuPanel.orderOut(nil); return nil }
-            if event.type == .leftMouseDown, event.window !== self.menuPanel { self.menuPanel.orderOut(nil) }
+            if event.type == .keyDown, event.keyCode == 53 { self.closeMenu(); return nil }
+            if event.type == .leftMouseDown, event.window !== self.menuPanel { self.closeMenu() }
             return event
         }
         observers.append(NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.menuPanel.orderOut(nil) }
+            MainActor.assumeIsolated { self?.closeMenu() }
         })
         registerHotKey()
         let center = NSWorkspace.shared.notificationCenter
@@ -102,38 +106,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     @objc private func lockSession() {
+        sidebar?.setSessionActive(false)
         model.setFeedbackActive(false)
-        menuPanel.orderOut(nil)
+        closeMenu()
         overlay?.setSessionActive(false)
     }
     @objc private func unlockSession() {
         model.setFeedbackActive(true)
         overlay?.setSessionActive(true)
+        sidebar?.setSessionActive(true)
+    }
+
+    private func closeMenu() {
+        menuPanel.orderOut(nil)
+        model.menuVisible = false
     }
 
     @objc private func togglePopover() {
-        if menuPanel.isVisible { menuPanel.orderOut(nil); return }
+        if menuPanel.isVisible { closeMenu(); return }
         guard statusItem.button?.window?.screen != nil else { return }
+        sidebar?.hide()
         model.refreshQuickControlStates()
         overlay?.close()
-        positionMenuPanel(animated: false)
+        positionMenuPanel()
+        model.menuVisible = true
         menuPanel.orderFrontRegardless()
     }
 
-    private func positionMenuPanel(animated: Bool) {
+    private func positionMenuPanel() {
         guard let button = statusItem.button, let window = button.window, let screen = window.screen else { return }
         let anchor = window.convertToScreen(button.convert(button.bounds, to: nil))
         let frame = OverlayLayout.menuPanelFrame(anchor: anchor, visible: screen.visibleFrame, size: CGSize(width: 340, height: menuContentHeight))
-        if animated && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-            NSAnimationContext.runAnimationGroup { context in
-                context.duration = 0.24
-                menuPanel.animator().setFrame(frame, display: true)
-            }
-        } else { menuPanel.setFrame(frame, display: true) }
+        guard menuPanel.frame != frame else { return }
+        // Apply the origin and height together. Animating the window separately from
+        // the tab's SwiftUI layout makes the header move for one frame.
+        menuPanel.setFrame(frame, display: true, animate: false)
     }
 
     @objc private func showSettings() {
-        menuPanel.orderOut(nil)
+        sidebar?.hide()
+        closeMenu()
         overlay?.close()
         if settings == nil {
             let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 660),
@@ -168,7 +180,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func showCleaning(_ mode: CleaningMode) {
-        menuPanel.orderOut(nil)
+        sidebar?.hide()
+        closeMenu()
         overlay?.close()
         cleaningWindow?.close()
         guard let screen = NSScreen.main ?? NSScreen.screens.first else { return }
@@ -220,6 +233,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         cleaningWork?.cancel()
         if let cleaningKeyboardMonitor { NSEvent.removeMonitor(cleaningKeyboardMonitor) }
+        sidebar?.stop()
         overlay?.stop()
         if let menuOutsideMonitor { NSEvent.removeMonitor(menuOutsideMonitor) }
         if let menuLocalMonitor { NSEvent.removeMonitor(menuLocalMonitor) }

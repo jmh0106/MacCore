@@ -2,6 +2,22 @@ import Foundation
 
 @main enum CoreLogicChecks {
     static func main() {
+        var delivery = NotificationDelivery()
+        assert(NotificationDelivery.isHistoryMarker("notificationHistoryHeader"))
+        assert(!NotificationDelivery.isHistoryMarker("AXScrollArea"))
+        assert(!delivery.shouldRead(1, baseline: true, region: 2, historyRegions: []))
+        assert(!delivery.shouldRead(1, baseline: false, region: 2, historyRegions: []))
+        assert(!delivery.shouldRead(2, baseline: false, region: 2, historyRegions: [2]))
+        assert(!delivery.shouldRead(2, baseline: false, region: 3, historyRegions: []),
+               "Closing history must not replay a card as a new banner")
+        assert(delivery.shouldRead(3, baseline: false, region: 3, historyRegions: [2]),
+               "A separate live banner should pass while history is visible")
+        delivery.remember(3)
+        assert(!delivery.shouldRead(3, baseline: false, region: 3, historyRegions: []))
+        assert(delivery.shouldRead(4, baseline: false, region: 3, historyRegions: []),
+               "A different notification with the same text should still appear")
+
+
         assert(AICompletionClassifier.provider(appName: "Codex", bundleID: "com.openai.codex", title: "Task completed", detail: "") == "Codex")
         assert(AICompletionClassifier.provider(appName: "Terminal", bundleID: "com.apple.Terminal", title: "Claude Code", detail: "작업을 완료했습니다") == "Claude Code")
         assert(AICompletionClassifier.provider(appName: "Antigravity", bundleID: nil, title: "Agent completed", detail: "") == "Antigravity")
@@ -58,6 +74,130 @@ import Foundation
 
         let screen = CGRect(x: -1920, y: -200, width: 1920, height: 1080)
         let visible = CGRect(x: -1920, y: -200, width: 1920, height: 1055)
+        let neighbor = CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let screens = [screen, neighbor]
+        let left = CGPoint(x: screen.minX, y: 300)
+        let right = CGPoint(x: neighbor.maxX - 1, y: 300)
+        assert(SidebarMode.off.edge(at: left, on: screen) == nil)
+        assert(SidebarMode.both.edge(at: left, on: screen) == .left)
+        assert(SidebarMode.both.edge(at: right, on: neighbor) == .right)
+        assert(SidebarMode.right.edge(at: left, on: screen) == nil)
+        assert(SidebarMode.left.edge(at: right, on: neighbor) == nil)
+        assert(SidebarEdge.left.screen(at: left, in: screens) == screen)
+        assert(SidebarEdge.right.screen(at: left, in: screens) == nil)
+        assert(SidebarEdge.right.screen(at: CGPoint(x: 1439, y: 300), in: screens) == neighbor)
+        assert(SidebarEdge.right.screen(at: CGPoint(x: 1434, y: 300), in: screens) == nil)
+        assert(SidebarEdge.right.screen(at: CGPoint(x: 1439, y: 890), in: screens) == nil)
+        assert(SidebarEdge.left.screen(at: CGPoint(x: 0, y: 300), in: screens) == nil)
+        assert(SidebarEdge.right.screen(at: CGPoint(x: -1, y: 300), in: screens) == nil)
+        assert(SidebarEdge.right.screen(at: CGPoint(x: -1, y: -100), in: screens) == screen,
+               "The exposed part of a shared edge should remain usable")
+        let drop = CGPoint(x: 1418, y: 300)
+        let registration = SidebarEdge.registrationDistance(scale: 2)
+        assert(registration == 64 && SidebarEdge.registrationDistance(scale: 1) == 128)
+        assert(SidebarEdge.right.screen(at: drop, in: screens, tolerance: registration) == neighbor)
+        assert(SidebarEdge.right.screen(at: CGPoint(x: 1376, y: 300), in: screens, tolerance: registration) == neighbor)
+        assert(SidebarEdge.right.screen(at: CGPoint(x: 1375, y: 300), in: screens, tolerance: registration) == nil)
+        assert(SidebarEdge.right.screen(at: drop, in: screens) == nil)
+        assert(SidebarEdge.right.screen(at: CGPoint(x: -24, y: 300), in: screens, tolerance: registration) == nil)
+        let sourceFrame = CGRect(x: 200, y: 270, width: 640, height: 480)
+        let grab = CGPoint(x: 500, y: 300)
+        let parked = sourceFrame.offsetBy(dx: drop.x - grab.x, dy: 0)
+        assert(SidebarEdge.right.matchesDrag(from: grab, to: drop, initial: sourceFrame, current: parked))
+        let leftDrop = CGPoint(x: 42, y: grab.y)
+        let movedLeft = sourceFrame.offsetBy(dx: leftDrop.x - grab.x, dy: 0)
+        assert(SidebarEdge.left.matchesDrag(from: grab, to: leftDrop, initial: sourceFrame, current: movedLeft))
+        assert(!SidebarEdge.right.matchesDrag(from: grab, to: leftDrop, initial: sourceFrame, current: movedLeft))
+        assert(!SidebarEdge.right.matchesDrag(from: grab, to: drop, initial: sourceFrame, current: sourceFrame))
+        assert(!SidebarEdge.right.matchesDrag(from: grab, to: drop, initial: sourceFrame,
+                                             current: parked.insetBy(dx: 10, dy: 0)))
+        let usable = CGRect(x: -1440, y: 25, width: 1440, height: 800)
+        for edge in [SidebarEdge.left, .right] {
+            let top = edge.revealedFrame(size: parked.size, in: usable, atTop: true)
+            let bottom = edge.revealedFrame(size: parked.size, in: usable, atTop: false)
+            assert(top.minY == usable.minY && bottom.maxY == usable.maxY)
+            assert(top.size == parked.size && bottom.size == parked.size)
+            assert(top.minX == bottom.minX)
+            assert(edge == .left ? top.minX == usable.minX : top.maxX == usable.maxX)
+        }
+        let tall = CGSize(width: 600, height: 950)
+        assert(SidebarEdge.right.revealedFrame(size: tall, in: usable, atTop: false).minY == usable.minY)
+        let display = CGRect(x: -1440, y: 0, width: 1440, height: 900)
+        let dockInset = usable.insetBy(dx: 68, dy: 0)
+        for edge in [SidebarEdge.left, .right] {
+            let target = edge.revealedFrame(size: parked.size, in: dockInset, atTop: false)
+            let hidden = edge.parkedFrame(for: target, in: display, scale: 2, others: [], depth: .shadow)!
+            assert(hidden.size == target.size && hidden.minY == target.minY)
+            assert(!hidden.insetBy(dx: -64, dy: 0).intersects(display))
+            assert(edge.isParked(hidden, in: display, others: []))
+            assert(!edge.opposite.isParked(hidden, in: display, others: []))
+            let clamped = hidden.offsetBy(dx: edge == .left ? 80 : -80, dy: 0)
+            assert(edge.isParked(clamped, in: display, others: []), "Shadow clearance is optional")
+            for scale: CGFloat in [1, 2] {
+                for depth in [SidebarEdge.Depth.pixel, .point] {
+                    let near = edge.parkedFrame(for: target, in: display, scale: scale, others: [], depth: depth)!
+                    assert(near.intersection(display).width == (depth == .pixel ? 1 / scale : 1))
+                    assert(edge.isParked(near, in: display, others: []))
+                    let drift = near.offsetBy(dx: edge == .left ? 80 : -80, dy: 0)
+                    assert(!edge.isParked(drift, in: display, others: []))
+                    var resized = near
+                    resized.size.width += 44
+                    if edge == .left {
+                        assert(!edge.isParked(resized, in: display, others: []))
+                        resized.origin.x -= 44
+                    }
+                    assert(edge.isParked(resized, in: display, others: []))
+                }
+            }
+        }
+        let adjacent = CGRect(x: 0, y: 240, width: 1440, height: 900)
+        let leftTarget = SidebarEdge.left.revealedFrame(size: parked.size, in: usable, atTop: true)
+        let hideLeft = SidebarEdge.left.parking(for: leftTarget, in: display, scale: 2, others: [], preferred: nil, depth: .shadow)!
+        assert(hideLeft.side == .right && hideLeft.origin.x == display.maxX + SidebarEdge.shadowClearance)
+        let retryLeft = SidebarEdge.left.parking(for: leftTarget, in: display, scale: 2, others: [], preferred: .right, depth: .pixel)!
+        assert(retryLeft.origin.x == display.maxX - 0.5 && retryLeft.slideEnd == hideLeft.slideEnd)
+        assert(hideLeft.slideEnd.x < display.minX && hideLeft.slideEnd.y == leftTarget.minY)
+        let wider = CGRect(origin: leftTarget.origin, size: CGSize(width: parked.width + 120, height: parked.height))
+        assert(SidebarEdge.left.parking(for: wider, in: display, scale: 2, others: [], preferred: nil, depth: .shadow)?.origin == hideLeft.origin)
+        let sameSide = SidebarEdge.left.parking(for: leftTarget, in: display, scale: 2, others: [adjacent], preferred: nil, depth: .shadow)!
+        assert(sameSide.side == .left && sameSide.slideEnd.x > sameSide.origin.x)
+        assert(sameSide.origin.x + leftTarget.width == display.minX - SidebarEdge.shadowClearance)
+        let targetFrame = SidebarEdge.right.revealedFrame(size: parked.size, in: display, atTop: true)
+        assert(SidebarEdge.right.parkedFrame(for: targetFrame, in: display, scale: 2, others: [adjacent], depth: .pixel) == nil)
+        let behindDisplay = SidebarEdge.right.parkedFrame(for: targetFrame, in: display, scale: 2, others: [], depth: .shadow)!
+        assert(!SidebarEdge.right.isParked(behindDisplay, in: display, others: [adjacent]))
+        let fartherDisplay = adjacent.offsetBy(dx: parked.width + 32, dy: 0)
+        let safe = SidebarEdge.right.parkedFrame(for: targetFrame, in: display, scale: 2, others: [fartherDisplay], depth: .shadow)!
+        assert(safe.minX == display.maxX - 0.5 && !safe.intersects(fartherDisplay))
+
+        var push = SidebarPush()
+        assert(!push.update(screen: screen, edge: .right, outward: 100, vertical: 0, at: 0))
+        assert(!push.update(screen: screen, edge: .right, outward: 0, vertical: 0, at: 2), "Dwelling alone must not open the sidebar")
+        assert(!push.update(screen: screen, edge: .right, outward: 12, vertical: 0, at: 2.05))
+        assert(!push.update(screen: screen, edge: .right, outward: 8, vertical: 0, at: 2.4), "Separate pushes must not accumulate")
+        assert(!push.update(screen: screen, edge: .right, outward: 10, vertical: 22, at: 2.45))
+        assert(!push.update(screen: screen, edge: .right, outward: 12, vertical: 0, at: 2.5))
+        assert(!push.update(screen: screen, edge: .right, outward: -2, vertical: 0, at: 2.55))
+        assert(!push.update(screen: screen, edge: .right, outward: 12, vertical: 0, at: 2.6))
+        assert(!push.update(screen: nil, edge: .right, outward: 0, vertical: 0, at: 2.65))
+        assert(!push.update(screen: screen, edge: .right, outward: 60, vertical: 0, at: 2.7))
+        assert(!push.update(screen: screen, edge: .right, outward: 25, vertical: 0, at: 2.71), "Ignore a brief flick")
+        assert(!push.update(screen: neighbor, edge: .right, outward: 40, vertical: 0, at: 2.8))
+        for i in 1...5 {
+            assert(!push.update(screen: neighbor, edge: .right, outward: 3, vertical: 1, at: 2.8 + 0.02 * Double(i)))
+        }
+        assert(push.update(screen: neighbor, edge: .right, outward: 3, vertical: 0, at: 2.92), "A steady push should open the sidebar")
+        assert(!push.update(screen: neighbor, edge: .right, outward: 5, vertical: 0, at: 3))
+        assert(!push.update(screen: neighbor, edge: .left, outward: 24, vertical: 0, at: 3.06))
+        assert(push.update(screen: neighbor, edge: .left, outward: 20, vertical: 0, at: 3.12))
+        let sidebarSize = CGSize(width: 212, height: 178)
+        let sidebar = OverlayLayout.sidebarFrame(edge: .left, pointerY: left.y, visible: visible, size: sidebarSize)
+        assert(sidebar.minX == visible.minX + 8 && sidebar.midY == left.y)
+        let high = OverlayLayout.sidebarFrame(edge: .right, pointerY: screen.maxY, visible: visible, size: sidebarSize)
+        assert(high.maxX == visible.maxX - 8 && high.maxY == visible.maxY - 8)
+        let low = OverlayLayout.sidebarFrame(edge: .left, pointerY: screen.minY, visible: visible, size: sidebarSize)
+        assert(low.minY == visible.minY + 8)
+
         let dot = OverlayLayout.frame(in: screen, visible: visible, size: CGSize(width: 44, height: 25))
         let panel = OverlayLayout.frame(in: screen, visible: visible, size: CGSize(width: 380, height: 360))
         assert(dot.midX == panel.midX && dot.maxY == panel.maxY, "Dot must remain inside the panel when opening")
@@ -113,6 +253,14 @@ import Foundation
         assert(NowPlayingTiming.position(elapsed: .nan, timestamp: .infinity, rate: .nan, playing: true, duration: 0, at: 110) == 0)
         assert(NowPlayingTiming.position(elapsed: 20, timestamp: 120, rate: 1, playing: true, duration: 240, at: 110) == 20)
 
+        let diskInfo = ReportedDiskCapacity(total: 494_384_795_648, available: 158_820_076_782)!
+        assert(diskInfo.used == 335_564_718_866)
+        assert(ReportedDiskCapacity.formatted(diskInfo.available) == "158.8 GB")
+        assert(ReportedDiskCapacity.formatted(diskInfo.total) == "494.4 GB")
+        assert((diskInfo.fractionUsed * 1000).rounded() == 679)
+        assert(ReportedDiskCapacity(total: 10, available: 0)?.fractionUsed == 1)
+        assert(ReportedDiskCapacity(total: 0, available: 0) == nil)
+        assert(ReportedDiskCapacity(total: 12, available: 13) == nil)
         let old = CPUSample(user: 100, system: 100, idle: 100, nice: 0)
         let next = CPUSample(user: 125, system: 125, idle: 150, nice: 0)
         assert(next.utilization(since: old) == 0.5)

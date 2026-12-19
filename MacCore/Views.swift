@@ -4,279 +4,6 @@ import UniformTypeIdentifiers
 
 private let fileDropTypes = [UTType.fileURL] + NSFilePromiseReceiver.readableDraggedTypes.compactMap { UTType($0) }
 
-private struct MinuteSnapBehavior: ScrollTargetBehavior {
-    let spacing: CGFloat
-
-    func updateTarget(_ target: inout ScrollTarget, context: TargetContext) {
-        guard spacing > 0 else { return }
-        let maxOffset = max(0, context.contentSize.width - context.containerSize.width)
-        target.rect.origin.x = min(maxOffset, max(0, (target.rect.origin.x / spacing).rounded() * spacing))
-    }
-}
-
-struct TimerView: View {
-    @ObservedObject var model: AppModel
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var rulerMinute: Int? = 25
-    @State private var rulerDragStartMinute: Int?
-    @State private var rulerHovered = false
-    @State private var wheelMonitor: Any?
-    @State private var wheelRemainder: CGFloat = 0
-    private let tickSpacing: CGFloat = 12
-    private var inProgress: Bool { model.countdown.isRunning || model.remaining < model.countdown.duration }
-    private var timeIsRunning: Bool { model.timerMode == .stopwatch ? model.stopwatchRunning : model.countdown.isRunning }
-    var body: some View {
-        VStack(spacing: 12) {
-            HStack(spacing: 4) {
-                ForEach(TimerMode.allCases) { mode in
-                    Button { model.timerMode = mode } label: {
-                        Text(mode.rawValue).font(.system(size: 11, weight: .semibold))
-                            .frame(maxWidth: .infinity).frame(height: 30)
-                            .foregroundStyle(model.timerMode == mode ? .white : .secondary)
-                            .background(model.timerMode == mode ? .white.opacity(0.12) : .clear, in: Capsule())
-                    }
-                }
-            }
-            VStack(spacing: 6) {
-                Text(displayTime)
-                    .font(.system(size: 48, weight: .light, design: .rounded)).monospacedDigit()
-                    .foregroundStyle(.orange)
-                    .contentTransition(.numericText(countsDown: model.timerMode != .stopwatch))
-                    .animation(reduceMotion || !timeIsRunning ? nil : .smooth(duration: 0.32), value: displayTime)
-                Text(statusText).font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
-            }.frame(height: 76)
-
-            if model.timerMode == .timer || model.timerMode == .pomodoro {
-                ruler
-                if model.timerMode == .pomodoro { pomodoroSettings }
-            } else {
-                Text("시작한 뒤에도 계속 측정합니다")
-                    .font(.system(size: 11)).foregroundStyle(.secondary).frame(height: 76)
-            }
-
-            HStack(spacing: 12) {
-                Button(action: resetAction) {
-                    Image(systemName: "arrow.counterclockwise").font(.system(size: 14, weight: .semibold))
-                        .frame(width: 44, height: 44).background(.white.opacity(0.09), in: Circle()).contentShape(Rectangle())
-                }.accessibilityLabel("초기화")
-                Button(action: toggleAction) {
-                    Label(primaryTitle, systemImage: primarySymbol)
-                        .font(.system(size: 14, weight: .semibold)).frame(maxWidth: .infinity).frame(height: 44)
-                        .foregroundStyle(.black).background(.orange, in: Capsule()).contentShape(Rectangle())
-                }
-            }
-        }.buttonStyle(PanelButtonStyle()).padding(.vertical, 4)
-            .onAppear {
-                installWheelMonitor()
-                rulerMinute = model.timerMode == .pomodoro ? model.pomodoroFocusMinutes : max(1, model.timerSeconds / 60)
-            }
-            .onDisappear(perform: removeWheelMonitor)
-            .onChange(of: model.timerMode) { _, mode in
-                rulerMinute = mode == .pomodoro ? model.pomodoroFocusMinutes : max(1, model.timerSeconds / 60)
-            }
-    }
-
-    private var ruler: some View {
-        GeometryReader { geometry in
-            let phaseIsActive = model.timerMode == .pomodoro ? model.pomodoroActive : inProgress
-            if phaseIsActive {
-                let duration = max(60, model.countdown.duration)
-                let durationMinutes = max(1, Int(ceil(duration / 60)))
-                let inset: CGFloat = 16
-                let travel = max(0, geometry.size.width - inset * 2)
-                let spacing = travel / CGFloat(durationMinutes)
-                let labelStride = max(5, Int(ceil(32 / max(spacing, 1) / 5)) * 5)
-                ZStack(alignment: .topLeading) {
-                    ForEach(0...durationMinutes, id: \.self) { minute in
-                        let x = inset + spacing * CGFloat(minute)
-                        VStack(spacing: 7) {
-                            Capsule().fill(minute % 5 == 0 ? Color.orange : Color.orange.opacity(0.58))
-                                .frame(width: min(3, max(1, spacing * 0.4)), height: minute % 5 == 0 ? 30 : 19)
-                            Text(minute % labelStride == 0 || minute == durationMinutes ? "\(minute)" : " ")
-                                .font(.system(size: 9, weight: .medium, design: .rounded)).foregroundStyle(.orange.opacity(0.8))
-                                .frame(width: 28).fixedSize(horizontal: true, vertical: false)
-                        }
-                        .frame(width: max(28, spacing), height: 58)
-                        .position(x: x, y: 29)
-                    }
-                    TimelineView(.animation(minimumInterval: 1.0 / 30, paused: !model.countdown.isRunning)) { _ in
-                        let remaining = phaseIsActive ? min(duration, model.countdown.remaining(at: ContinuousTime.now)) : duration
-                        Image(systemName: "triangle.fill")
-                            .font(.system(size: 9))
-                            .foregroundStyle(.orange)
-                            .position(x: inset + travel * remaining / duration, y: 66)
-                    }
-                }
-            } else {
-                VStack(spacing: 2) {
-                ScrollView(.horizontal) {
-                    LazyHStack(spacing: 0) {
-                        ForEach(1...180, id: \.self) { minute in
-                            minuteTick(minute).id(minute)
-                        }
-                    }
-                    .overlay(alignment: .leading) {
-                        // Keep the zero mark visible without making it a selectable scroll target.
-                        minuteTick(0).offset(x: -tickSpacing).allowsHitTesting(false)
-                    }
-                    .scrollTargetLayout()
-                    .padding(.horizontal, max(0, (geometry.size.width - tickSpacing) / 2))
-                }
-                .scrollPosition(id: $rulerMinute, anchor: .center)
-                .scrollTargetBehavior(MinuteSnapBehavior(spacing: tickSpacing))
-                .scrollIndicators(.hidden)
-                .gesture(DragGesture(minimumDistance: 5).onChanged { value in
-                    guard abs(value.translation.width) > abs(value.translation.height) else { return }
-                    let start = rulerDragStartMinute ?? rulerMinute ?? max(1, model.timerSeconds / 60)
-                    rulerDragStartMinute = start
-                    let minute = min(180, max(1, start + Int((value.translation.width / tickSpacing).rounded())))
-                    guard rulerMinute != minute else { return }
-                    rulerMinute = minute
-                }.onEnded { _ in
-                    rulerDragStartMinute = nil
-                })
-                .mask(LinearGradient(stops: [.init(color: .clear, location: 0), .init(color: .black, location: 0.08),
-                                             .init(color: .black, location: 0.92), .init(color: .clear, location: 1)],
-                                     startPoint: .leading, endPoint: .trailing))
-                .contentShape(Rectangle())
-                .onHover { rulerHovered = $0 }
-                .onAppear { rulerMinute = model.timerMode == .pomodoro ? model.pomodoroFocusMinutes : max(1, model.timerSeconds / 60) }
-                .onChange(of: rulerMinute) { _, minute in
-                    guard let minute else { return }
-                    guard minute > 0 else { rulerMinute = 1; return }
-                    if model.timerMode == .pomodoro {
-                        model.selectPomodoroFocusMinutes(minute)
-                    } else {
-                        guard !model.countdown.isRunning, minute * 60 != model.timerSeconds else { return }
-                        model.selectTimerSeconds(minute * 60)
-                    }
-                }
-                .frame(height: 58)
-                Image(systemName: "triangle.fill")
-                    .font(.system(size: 9))
-                    .foregroundStyle(.orange)
-                }
-            }
-        }.frame(height: 70)
-    }
-
-    private func minuteTick(_ minute: Int) -> some View {
-        VStack(spacing: 7) {
-            Capsule().fill(minute % 5 == 0 ? Color.orange : Color.orange.opacity(0.58))
-                .frame(width: 3, height: minute % 5 == 0 ? 30 : 19)
-            Text(minute % 5 == 0 ? "\(minute)" : " ")
-                .font(.system(size: 9, weight: .medium, design: .rounded)).foregroundStyle(.orange.opacity(0.8))
-                .frame(width: 28).fixedSize(horizontal: true, vertical: false)
-        }.frame(width: tickSpacing, height: 58)
-    }
-
-    private var pomodoroSettings: some View {
-        HStack(spacing: 8) {
-            Menu {
-                ForEach(1...30, id: \.self) { minutes in
-                    Button("\(minutes)분") { model.pomodoroBreakMinutes = minutes }
-                }
-            } label: {
-                pomodoroSetting(title: "휴식 시간", value: "\(model.pomodoroBreakMinutes)분")
-            }.accessibilityLabel("휴식 시간, \(model.pomodoroBreakMinutes)분")
-
-            Menu {
-                ForEach(1...12, id: \.self) { count in
-                    Button("\(count)회") { model.pomodoroSessionCount = count }
-                }
-            } label: {
-                pomodoroSetting(title: "총 세션 수", value: "\(model.pomodoroSessionCount)회")
-            }.accessibilityLabel("총 세션 수, \(model.pomodoroSessionCount)회")
-        }
-    }
-
-    private func pomodoroSetting(title: String, value: String) -> some View {
-        HStack {
-            VStack(alignment: .leading, spacing: 5) {
-                Text(title).font(.system(size: 10, weight: .medium)).foregroundStyle(.secondary)
-                Text(value).font(.system(size: 13, weight: .semibold)).foregroundStyle(.orange)
-            }
-            Spacer(minLength: 4)
-            Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold)).foregroundStyle(.secondary)
-        }
-        .padding(.horizontal, 12).frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
-        .background(.white.opacity(0.055), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .contentShape(Rectangle())
-    }
-
-    private func installWheelMonitor() {
-        guard wheelMonitor == nil else { return }
-        wheelMonitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak model] event in
-            guard let model, rulerHovered,
-                  (model.timerMode == .pomodoro ? !model.pomodoroActive : !model.countdown.isRunning),
-                  !event.hasPreciseScrollingDeltas else { return event }
-            let delta = event.scrollingDeltaY == 0 ? -event.scrollingDeltaX : event.scrollingDeltaY
-            wheelRemainder += delta
-            let steps = Int(wheelRemainder)
-            guard steps != 0 else { return nil }
-            wheelRemainder -= CGFloat(steps)
-            let minute = min(180, max(1, (rulerMinute ?? model.timerSeconds / 60) + steps))
-            rulerMinute = minute
-            return nil
-        }
-    }
-
-    private func removeWheelMonitor() {
-        if let wheelMonitor { NSEvent.removeMonitor(wheelMonitor) }
-        wheelMonitor = nil
-        wheelRemainder = 0
-    }
-
-    private var displayTime: String {
-        switch model.timerMode {
-        case .timer: inProgress ? Countdown.display(model.remaining) : Countdown.display(Double((rulerMinute ?? model.timerSeconds / 60) * 60))
-        case .stopwatch: Countdown.display(model.stopwatchElapsed)
-        case .pomodoro: model.pomodoroActive ? Countdown.display(model.remaining) :
-            (model.pomodoroCycles >= model.pomodoroSessionCount ? "00:00" : Countdown.display(Double(model.pomodoroOnBreak ? model.pomodoroBreakMinutes * 60 : model.pomodoroFocusMinutes * 60)))
-        }
-    }
-    private var statusText: String {
-        if model.timerMode == .stopwatch { return model.stopwatchRunning ? "측정 중" : "스톱워치" }
-        if model.timerMode == .pomodoro {
-            if !model.pomodoroActive && model.pomodoroCycles >= model.pomodoroSessionCount { return "포모도로 완료" }
-            if model.pomodoroActive {
-                let session = min(model.pomodoroSessionCount, model.pomodoroCycles + (model.pomodoroOnBreak ? 0 : 1))
-                return "\(model.pomodoroOnBreak ? "휴식" : "집중") · \(session)/\(model.pomodoroSessionCount)회"
-            }
-            return "공부 시간 설정 · 총 \(model.pomodoroSessionCount)회"
-        }
-        return model.countdown.isRunning ? "남은 시간" : (model.remaining == 0 ? "타이머 완료" : (inProgress ? "일시 정지됨" : "드래그해서 시간 설정"))
-    }
-    private var primaryTitle: String {
-        if model.timerMode == .stopwatch { return model.stopwatchRunning ? "일시 정지" : "시작" }
-        if model.timerMode == .pomodoro {
-            if model.pomodoroActive && model.countdown.isRunning { return "일시 정지" }
-            if model.pomodoroActive && model.remaining > 0 { return "계속" }
-            return "시작"
-        }
-        return model.countdown.isRunning ? "일시 정지" : (inProgress && model.remaining > 0 ? "계속" : "시작")
-    }
-    private var primarySymbol: String { primaryTitle == "일시 정지" ? "pause.fill" : "play.fill" }
-    private var toggleAction: () -> Void {
-        switch model.timerMode {
-        case .timer: return { if model.countdown.isRunning { model.pauseTimer() } else if inProgress && model.remaining > 0 { model.resumeTimer() } else { model.startTimer() } }
-        case .stopwatch: return { model.stopwatchRunning ? model.pauseStopwatch() : model.startStopwatch() }
-        case .pomodoro: return {
-            if model.pomodoroActive && model.countdown.isRunning { model.pauseTimer() }
-            else if model.pomodoroActive && model.remaining > 0 { model.resumeTimer() }
-            else { model.startPomodoro() }
-        }
-        }
-    }
-    private var resetAction: () -> Void {
-        switch model.timerMode {
-        case .timer: return model.resetTimer
-        case .stopwatch: return model.resetStopwatch
-        case .pomodoro: return model.resetPomodoro
-        }
-    }
-}
-
 struct FilesView: View {
     @ObservedObject var model: AppModel
     @State private var trayTargeted = false
@@ -349,71 +76,6 @@ struct FilesView: View {
     }
 }
 
-struct ClipboardView: View {
-    @ObservedObject var model: AppModel
-    @State private var search = ""
-    @State private var listHeight: CGFloat = 64
-    var body: some View {
-        VStack(spacing: 12) {
-            Toggle("복사 기록", isOn: Binding(get: { model.clipboardEnabled }, set: model.setClipboard))
-                .toggleStyle(.switch).controlSize(.small)
-            if !model.clipboardEnabled {
-                Label("켜진 동안 복사한 내용만 기록합니다.\n기존 기록은 앱을 다시 열어도 유지됩니다.", systemImage: "lock.shield")
-                    .font(.caption).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading)
-            }
-            TextField("복사한 내용 검색", text: $search).textFieldStyle(.roundedBorder)
-            if items.isEmpty {
-                VStack(spacing: 12) {
-                    Image(systemName: "clipboard").font(.system(size: 34, weight: .light)).foregroundStyle(.secondary)
-                    Text(search.isEmpty ? "아직 복사 기록이 없습니다" : "검색 결과가 없습니다").font(.callout).foregroundStyle(.secondary)
-                }.frame(maxWidth: .infinity, minHeight: 96)
-            } else {
-                ScrollView {
-                    LazyVStack(spacing: 6) {
-                        ForEach(items) { item in
-                            HStack(spacing: 9) {
-                                Button { model.copyClipboard(item) } label: {
-                                    HStack(spacing: 10) {
-                                        if let image = item.image {
-                                            Image(nsImage: image).resizable().scaledToFit()
-                                                .frame(width: 64, height: 48)
-                                                .background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 6))
-                                                .clipShape(RoundedRectangle(cornerRadius: 6))
-                                        } else {
-                                            Image(systemName: item.symbol).foregroundStyle(.secondary).frame(width: 18)
-                                        }
-                                        Text(item.title).font(.system(size: 12)).lineLimit(2)
-                                            .frame(maxWidth: .infinity, alignment: .leading)
-                                    }.frame(maxWidth: .infinity, minHeight: 32, alignment: .leading).contentShape(Rectangle())
-                                }.buttonStyle(PanelButtonStyle()).help("다시 복사")
-                                Button {
-                                    if let i = model.clipboard.firstIndex(where: { $0.id == item.id }) { model.clipboard[i].pinned.toggle() }
-                                } label: { Image(systemName: item.pinned ? "pin.fill" : "pin").frame(width: 28, height: 32).contentShape(Rectangle()) }
-                                    .buttonStyle(PanelButtonStyle()).foregroundStyle(item.pinned ? .orange : .secondary).accessibilityLabel("기록 고정 전환")
-                                Button(role: .destructive) { model.clipboard.removeAll { $0.id == item.id } } label: {
-                                    Image(systemName: "trash").frame(width: 28, height: 32).contentShape(Rectangle())
-                                }.buttonStyle(PanelButtonStyle()).foregroundStyle(.secondary)
-                                    .help("기록 삭제").accessibilityLabel("\(item.title) 기록 삭제")
-                            }.padding(10).background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 10))
-                            .contextMenu { Button("기록 삭제", role: .destructive) { model.clipboard.removeAll { $0.id == item.id } } }
-                        }
-                    }
-                    .onGeometryChange(for: CGFloat.self) { ceil($0.size.height) } action: { listHeight = $0 }
-                }.frame(height: min(230, max(1, listHeight)))
-            }
-            HStack {
-                Text("\(model.clipboard.count)개 · 기기 내 보관").font(.system(size: 10)).foregroundStyle(.secondary).padding(.leading, 8)
-                Spacer()
-                Button("전체 삭제", role: .destructive) { model.clipboard.removeAll() }.controlSize(.small).disabled(model.clipboard.isEmpty)
-            }
-        }
-    }
-    private var items: [ClipboardItem] {
-        model.clipboard.filter { search.isEmpty || $0.searchableText.localizedCaseInsensitiveContains(search) }
-            .sorted { $0.pinned != $1.pinned ? $0.pinned : $0.date > $1.date }
-    }
-}
-
 struct MusicView: View {
     @ObservedObject var model: AppModel
     var geometry: Namespace.ID? = nil
@@ -433,8 +95,8 @@ struct MusicView: View {
                     }
                 }.frame(maxWidth: .infinity, alignment: .leading)
                     .matchedGeometryEffect(id: "music-label", in: geometry ?? localGeometry)
-                PlaybackIndicator(playing: model.music.playing)
-                    .foregroundStyle(model.music.artworkTint.map { Color(nsColor: $0) } ?? Color.white.opacity(0.8))
+                PlaybackIndicator(playing: model.music.playing, color: model.music.artworkTint ?? .white.withAlphaComponent(0.8))
+                    .frame(width: 18, height: 18).allowsHitTesting(false).accessibilityHidden(true)
             }
             if model.musicConnected && model.music.hasTrack {
                 if model.music.duration > 0 { VStack(spacing: 3) {
@@ -470,7 +132,7 @@ struct MusicView: View {
             }
         }
         .buttonStyle(PanelButtonStyle()).padding(.vertical, 6)
-        .onAppear { position = model.music.position }
+        .onAppear { position = model.music.currentPosition }
         .onChange(of: model.music.position) { _, value in if !scrubbing { position = value } }
     }
     private func playbackButton(_ symbol: String, title: String, size: CGFloat = 20, action: @escaping () -> Void) -> some View {
@@ -486,7 +148,7 @@ struct PanelContent: View {
     var body: some View {
         Group {
             switch model.tab {
-            case .timer: TimerView(model: model)
+            case .timer: TimerView(model: model.timers)
             case .files: FilesView(model: model)
             case .clipboard: ClipboardView(model: model)
             case .music: MusicView(model: model)
@@ -503,9 +165,11 @@ struct OverlayView: View {
     @Namespace private var musicGeometry
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private var activity: Bool { model.compactTimer || model.compactMusic || model.islandNotice != nil }
+    private var idleHover: Bool { !model.expanded && !activity && model.islandHovered }
     private var faceSize: CGSize {
         if model.expanded { return model.expandedSize }
-        return activity ? model.compactSize : CGSize(width: 76, height: 24)
+        if activity { return model.compactSize }
+        return idleHover ? CGSize(width: 84, height: 27) : CGSize(width: 76, height: 24)
     }
     private func receiveIslandDrop(_ providers: [NSItemProvider]) -> Bool {
         let location = NSEvent.mouseLocation
@@ -519,11 +183,7 @@ struct OverlayView: View {
     private var compactActivityContent: some View {
         HStack(spacing: 9) {
             if model.compactTimer {
-                Image(systemName: "timer").foregroundStyle(.orange)
-                Spacer(minLength: 0)
-                Text(Countdown.display(model.remaining)).font(.system(size: 12, weight: .semibold, design: .rounded)).monospacedDigit().foregroundStyle(.orange)
-                    .contentTransition(.numericText(countsDown: true))
-                    .animation(reduceMotion ? nil : .smooth(duration: 0.32), value: Countdown.display(model.remaining))
+                CompactTimerView(model: model.timers)
             } else {
                 ArtworkView(image: model.music.artwork, size: 20)
                     .matchedGeometryEffect(id: "music-artwork", in: musicGeometry)
@@ -531,8 +191,8 @@ struct OverlayView: View {
                     Text(model.music.title).font(.system(size: 10.5, weight: .semibold)).lineLimit(1)
                     Text(model.music.artist).font(.system(size: 8.5, weight: .medium)).foregroundStyle(.white.opacity(0.65)).lineLimit(1)
                 }.frame(maxWidth: .infinity).matchedGeometryEffect(id: "music-label", in: musicGeometry)
-                PlaybackIndicator(playing: model.music.playing).frame(width: 20)
-                    .foregroundStyle(model.music.artworkTint.map { Color(nsColor: $0) } ?? .cyan)
+                PlaybackIndicator(playing: model.music.playing, color: model.music.artworkTint ?? .systemCyan)
+                    .frame(width: 18, height: 18).frame(width: 20).allowsHitTesting(false).accessibilityHidden(true)
             }
         }.padding(.horizontal, 20).frame(maxWidth: .infinity, maxHeight: .infinity).contentShape(Rectangle())
     }
@@ -629,7 +289,7 @@ struct OverlayView: View {
                     VStack(spacing: 0) {
                         Button(action: model.revealOverlay) {
                             compactActivityContent.frame(width: faceSize.width, height: 30)
-                        }.accessibilityLabel(model.compactTimer ? "타이머 열기" : "음악 플레이어 열기")
+                        }.accessibilityLabel(model.compactTimerMode.map { $0.rawValue + " 열기" } ?? "음악 플레이어 열기")
                         Rectangle().fill(.white.opacity(0.1)).frame(width: faceSize.width - 40, height: 1)
                         Button(action: model.openIslandNotice) {
                             IslandNoticeView(notice: notice, stacked: true).frame(width: faceSize.width, height: 30).contentShape(Rectangle())
@@ -644,7 +304,7 @@ struct OverlayView: View {
                 } else if activity {
                     Button(action: model.revealOverlay) {
                         compactActivityContent.frame(width: faceSize.width, height: faceSize.height)
-                    }.accessibilityLabel(model.compactTimer ? "타이머 열기" : "음악 플레이어 열기")
+                    }.accessibilityLabel(model.compactTimerMode.map { $0.rawValue + " 열기" } ?? "음악 플레이어 열기")
                 } else {
                     Button(action: model.revealOverlay) {
                         Image(systemName: "circle.hexagongrid")
@@ -658,7 +318,7 @@ struct OverlayView: View {
                 }
             }
             .modifier(IslandMorph(width: faceSize.width, height: faceSize.height,
-                                  radius: model.expanded ? 28 : (activity ? 11 : 12),
+                                  radius: model.expanded ? 28 : (activity ? 11 : faceSize.height / 2),
                                   topInset: model.expanded || activity ? 0 : (model.menuBarHeight - faceSize.height) / 2,
                                   attachment: model.expanded || activity ? 1 : 0))
         }
@@ -666,7 +326,7 @@ struct OverlayView: View {
         .animation(reduceMotion ? .easeOut(duration: 0.15) : .spring(response: 0.48, dampingFraction: 0.84), value: model.expanded)
         .animation(reduceMotion ? nil : .spring(response: 0.38, dampingFraction: 0.85), value: activity)
         .animation(reduceMotion ? nil : .spring(response: 0.38, dampingFraction: 0.85), value: model.toolContentHeights)
-        .animation(reduceMotion ? nil : .spring(response: 0.36, dampingFraction: 0.76), value: model.islandHovered)
+        .animation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.82), value: idleHover)
         .animation(reduceMotion ? .easeOut(duration: 0.15) : .spring(response: 0.4, dampingFraction: 0.86), value: model.islandNotice?.id)
         .buttonStyle(PanelButtonStyle())
         .onDrop(of: fileDropTypes, isTargeted: $dropTargeted, perform: receiveIslandDrop)
@@ -832,6 +492,7 @@ private struct MenuQuickActionsView: View {
 private enum MenuPopoverSection: String, CaseIterable, Identifiable {
     case aiLimits = "AI 한도"
     case computer = "컴퓨터 이용 정보"
+    case mixer = "볼륨 믹서"
     var id: String { rawValue }
 }
 
@@ -849,22 +510,32 @@ private struct AIUsageLimitsView: View {
                 Text("남은 구독 한도").font(.system(size: 12, weight: .semibold))
                 Spacer()
                 Button { usage.refresh() } label: {
-                    Image(systemName: "arrow.clockwise").frame(width: 28, height: 28).contentShape(Rectangle())
+                    Group {
+                        if usage.isRefreshing { ProgressView().controlSize(.small) }
+                        else { Image(systemName: "arrow.clockwise") }
+                    }.frame(width: 28, height: 28).contentShape(Rectangle())
                 }.buttonStyle(.plain).disabled(usage.isRefreshing).accessibilityLabel("사용량 새로고침")
             }
-            providerCard("Codex", symbol: "circle.hexagongrid.fill", color: .green) {
-                if let codex = usage.codex {
+            providerCard("Codex", symbol: "circle.hexagongrid.fill", color: .green,
+                         updatedAt: usage.codex.updatedAt, failure: usage.codex.failure) {
+                if let codex = usage.codex.value {
                     Text(codex.planName).font(.system(size: 10)).foregroundStyle(.secondary)
                     quotaRow("5시간", limit: codex.primary, color: Color(red: 0.40, green: 0.61, blue: 0.76))
                     if let weekly = codex.weekly { quotaRow("주간", limit: weekly, color: Color(red: 0.60, green: 0.52, blue: 0.70)) }
-                } else { status(usage.codexStatus) }
+                } else { status(usage.codex.failure ?? "불러오는 중") }
             }
             providerCard("Claude Code", symbol: "sparkle", color: .orange) {
                 status(claudeAvailable ? "CLI 감지됨 · 구독 한도를 가져올 수 없음" : "이 Mac에서 Claude Code CLI 감지 안 됨")
             }
-            providerCard("Antigravity", symbol: "sparkles", color: .cyan) {
-                if usage.antigravity.isEmpty { status(usage.antigravityStatus) }
-                else { ForEach(usage.antigravity) { quotaRow($0.id, limit: CodexUsageReader.Limit(remainingPercent: $0.remainingPercent, resetsAt: $0.resetsAt, windowDurationMinutes: $0.windowDurationMinutes), color: Color(red: 0.40, green: 0.61, blue: 0.76)) } }
+            providerCard("Antigravity", symbol: "sparkles", color: .cyan,
+                         updatedAt: usage.antigravity.updatedAt, failure: usage.antigravity.failure) {
+                if let quotas = usage.antigravity.value {
+                    ForEach(quotas) { quota in
+                        let limit = CodexUsageReader.Limit(remainingPercent: quota.remainingPercent, resetsAt: quota.resetsAt,
+                                                          windowDurationMinutes: quota.windowDurationMinutes)
+                        quotaRow(quota.id, limit: limit, color: Color(red: 0.40, green: 0.61, blue: 0.76))
+                    }
+                } else { status(usage.antigravity.failure ?? "불러오는 중") }
             }
             Text("표시는 구독 한도 기준이며 API 사용 금액과는 별도입니다.")
                 .font(.system(size: 9)).foregroundStyle(.secondary)
@@ -873,12 +544,31 @@ private struct AIUsageLimitsView: View {
     }
 
     private func providerCard<Content: View>(_ title: String, symbol: String, color: Color,
+                                             updatedAt: Date? = nil, failure: String? = nil,
                                              @ViewBuilder content: () -> Content) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            Label(title, systemImage: symbol).font(.system(size: 11, weight: .semibold)).foregroundStyle(color)
+            HStack(spacing: 6) {
+                Label(title, systemImage: symbol).font(.system(size: 11, weight: .semibold)).foregroundStyle(color)
+                    .fixedSize()
+                Spacer(minLength: 0)
+                if let updatedAt {
+                    freshness(updatedAt, failure: failure).minimumScaleFactor(0.85)
+                }
+            }
             content()
         }.padding(12).frame(maxWidth: .infinity, alignment: .leading)
             .background(.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+    }
+
+    @ViewBuilder private func freshness(_ updated: Date, failure: String?) -> some View {
+        let stamp = updated.formatted(date: Calendar.current.isDateInToday(updated) ? .omitted : .numeric, time: .shortened)
+        if let failure {
+            Label("갱신 실패 · \(stamp) 기준", systemImage: "exclamationmark.triangle")
+                .font(.system(size: 10, weight: .medium)).foregroundStyle(.orange)
+                .help(failure)
+        } else {
+            Text("\(stamp) 업데이트").font(.system(size: 9)).foregroundStyle(.secondary)
+        }
     }
 
     private func status(_ text: String) -> some View {
@@ -922,37 +612,63 @@ struct MenuPopoverView: View {
     var onHeightChange: (CGFloat) -> Void = { _ in }
     @State private var section: MenuPopoverSection = .aiLimits
 
+    private let inset: CGFloat = 20
+    private let spacing: CGFloat = 14
+    private let tabHeight: CGFloat = 24
+    private let footerHeight: CGFloat = 30
+
+    private var fixedHeight: CGFloat { 2 * inset + tabHeight + spacing * 3 + 1 + footerHeight }
+
     var body: some View {
-        VStack(spacing: 14) {
+        VStack(spacing: spacing) {
             Picker("정보 종류", selection: $section) {
                 ForEach(MenuPopoverSection.allCases) { item in Text(item.rawValue).tag(item) }
-            }.pickerStyle(.segmented).labelsHidden()
-            Group {
-                switch section {
-                case .aiLimits: AIUsageLimitsView(usage: model.aiUsage)
-                case .computer:
-                    VStack(spacing: 12) {
-                        CompactSystemView(model: model)
-                        MenuQuickActionsView(model: model)
+            }.pickerStyle(.segmented).controlSize(.small).labelsHidden()
+                .frame(height: tabHeight).fixedSize(horizontal: false, vertical: true)
+            // The header stays in the same slot while a taller page is measured.
+            // Only the page scrolls if its ideal height exceeds the available screen.
+            ScrollView {
+                page
+                    .frame(maxWidth: .infinity, alignment: .top)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .onGeometryChange(for: CGFloat.self) { ceil($0.size.height) } action: { height in
+                        if height > 0 { onHeightChange(height + fixedHeight) }
                     }
-                }
-            }.frame(maxWidth: .infinity, alignment: .top)
-            Divider()
+            }
+            .id(section)
+            .scrollBounceBehavior(.basedOnSize)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            Divider().frame(height: 1)
             HStack {
                 Button { model.settingsPage = .general; model.showSettings() } label: {
-                    Image(systemName: "gearshape").frame(width: 32, height: 30).contentShape(Rectangle())
+                    Image(systemName: "gearshape").frame(width: 32, height: footerHeight).contentShape(Rectangle())
                 }.help("설정").accessibilityLabel("설정 열기")
                 Spacer()
                 Button { NSApp.terminate(nil) } label: {
-                    Image(systemName: "power").frame(width: 32, height: 30).contentShape(Rectangle())
+                    Image(systemName: "power").frame(width: 32, height: footerHeight).contentShape(Rectangle())
                 }.accessibilityLabel("MacCore 종료")
             }.font(.system(size: 11, weight: .medium)).buttonStyle(PanelButtonStyle())
-        }.padding(20).frame(maxWidth: .infinity, alignment: .top)
-            .fixedSize(horizontal: false, vertical: true)
+                .frame(height: footerHeight)
+        }.padding(inset)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             .background(Color(white: 0.105), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
             .overlay { RoundedRectangle(cornerRadius: 20).strokeBorder(.white.opacity(0.1), lineWidth: 0.5).allowsHitTesting(false) }
-            .onGeometryChange(for: CGFloat.self) { ceil($0.size.height) } action: { onHeightChange($0) }
-            .frame(maxHeight: .infinity, alignment: .top)
+            .onChange(of: model.menuVisible ? section : nil, initial: true) { _, current in
+                model.performanceVisible = current == .computer
+                model.mixer.setVisible(current == .mixer)
+            }
             .preferredColorScheme(.dark)
+    }
+
+    @ViewBuilder private var page: some View {
+        switch section {
+        case .aiLimits: AIUsageLimitsView(usage: model.aiUsage)
+        case .mixer: AudioMixerView(mixer: model.mixer)
+        case .computer:
+            VStack(spacing: 12) {
+                CompactSystemView(model: model)
+                MenuQuickActionsView(model: model)
+            }
+        }
     }
 }

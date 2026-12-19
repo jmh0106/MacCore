@@ -30,9 +30,9 @@ import MediaRemoteAdapter
         model.music = MusicState(payload: TrackInfo.Payload(title: "Vancouver", artist: "BIG Naughty (서동현)", isPlaying: true,
             durationMicros: 240_000_000, applicationName: "Design preview"))
         assert(model.compactSize == CGSize(width: 272, height: 30))
-        assert(OverlayLayout.compactSize(menuBarHeight: 30, music: true, timer: false, noticeWidth: 336, hovered: false) == CGSize(width: 272, height: 61))
-        assert(OverlayLayout.compactSize(menuBarHeight: 30, music: false, timer: true, noticeWidth: 336, hovered: false) == CGSize(width: 240, height: 61))
-        assert(OverlayLayout.compactSize(menuBarHeight: 30, music: false, timer: false, noticeWidth: 540, hovered: false) == CGSize(width: 540, height: 30))
+        assert(OverlayLayout.compactSize(menuBarHeight: 30, music: true, timer: false, noticeWidth: 336) == CGSize(width: 272, height: 61))
+        assert(OverlayLayout.compactSize(menuBarHeight: 30, music: false, timer: true, noticeWidth: 336) == CGSize(width: 240, height: 61))
+        assert(OverlayLayout.compactSize(menuBarHeight: 30, music: false, timer: false, noticeWidth: 540) == CGSize(width: 540, height: 30))
         let artwork = NSImage(size: NSSize(width: 40, height: 40), flipped: false) { rect in
             NSColor.systemCyan.setFill(); NSBezierPath(roundedRect: rect, xRadius: 7, yRadius: 7).fill()
             return true
@@ -40,7 +40,7 @@ import MediaRemoteAdapter
         model.music.artwork = artwork
         try render(model, directory, "music")
         model.islandHovered = true
-        assert(model.compactSize == CGSize(width: 290, height: 36) && !model.expanded)
+        assert(model.compactSize == CGSize(width: 272, height: 30) && !model.expanded, "Hovering must not resize or open the island")
         try render(model, directory, "music-hover")
         model.islandHovered = false
 

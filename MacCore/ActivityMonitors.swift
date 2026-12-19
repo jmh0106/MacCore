@@ -51,7 +51,7 @@ final class NotificationMonitor {
     private var application: AXUIElement?
     private var workspaceObserver: NSObjectProtocol?
     private var pending: DispatchWorkItem?
-    private var visible = Set<String>()
+    private var delivery = NotificationDelivery()
     private var onNotice: ((IslandNotice) -> Void)?
     private(set) var error: String?
 
@@ -71,20 +71,21 @@ final class NotificationMonitor {
             object: nil, queue: .main) { [weak self] event in
                 guard let app = event.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
                       app.bundleIdentifier == "com.apple.notificationcenterui" else { return }
-                MainActor.assumeIsolated { self?.attach(to: app, suppressExisting: false) }
+                MainActor.assumeIsolated { self?.attach(to: app) }
             }
         if let app = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.notificationcenterui").first {
-            attach(to: app, suppressExisting: true)
+            attach(to: app)
             return observer != nil
         }
         return true
     }
 
-    private func attach(to app: NSRunningApplication, suppressExisting: Bool) {
+    private func attach(to app: NSRunningApplication) {
         if let observer { CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes) }
         observer = nil
         application = nil
-        visible.removeAll()
+        pending?.cancel()
+        pending = nil
         let element = AXUIElementCreateApplication(app.processIdentifier)
         AXUIElementSetMessagingTimeout(element, 0.15)
         var created: AXObserver?
@@ -100,40 +101,58 @@ final class NotificationMonitor {
         guard registered.contains(.success) else { error = "이 macOS에서 알림 배너 변경을 감지하지 못했습니다."; return }
         observer = created
         application = element
-        visible = suppressExisting ? Set(notices().map(\.0)) : []
+        readBanners(baseline: true)
         CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(created), .commonModes)
-        if !suppressExisting { scheduleRead() }
     }
 
     private func scheduleRead() {
         pending?.cancel()
         let work = DispatchWorkItem { [weak self] in
             guard let self, Self.hasAccess else { self?.stop(); return }
-            let current = self.notices()
-            for (key, notice) in current where !self.visible.contains(key) { self.onNotice?(notice) }
-            self.visible = Set(current.map(\.0))
+            self.readBanners(baseline: false)
         }
         pending = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.1, execute: work)
     }
 
-    private func notices() -> [(String, IslandNotice)] {
-        guard let application else { return [] }
-        var result: [(String, IslandNotice)] = []
-        var queue = (attribute(application, kAXWindowsAttribute) as? [AXUIElement]) ?? []
-        var visited = 0
-        let deadline = ProcessInfo.processInfo.systemUptime + 0.08
-        while !queue.isEmpty, visited < 256, ProcessInfo.processInfo.systemUptime < deadline {
-            let element = queue.removeFirst()
-            visited += 1
-            let subrole = string(element, kAXSubroleAttribute)
-            if ["AXNotificationCenterBanner", "AXNotificationCenterAlert"].contains(subrole), let notice = notice(from: element) {
-                result.append(("\(CFHash(element)):\(notice.title):\(notice.detail)", notice))
-            } else {
-                queue.append(contentsOf: children(element).prefix(64))
+    private func readBanners(baseline: Bool) {
+        guard let application, let windows = attribute(application, kAXWindowsAttribute) as? [AXUIElement] else { return }
+        let deadline = ProcessInfo.processInfo.systemUptime + 0.1
+        for window in windows {
+            // A live banner may itself be inside a scroll area. Classify each
+            // region by its siblings before reading any notification text.
+            var queue: [(AXUIElement, Int)] = [(window, 0)]
+            var banners: [(AXUIElement, Int)] = []
+            var historyRegions = Set<Int>()
+            var index = 0
+            while index < queue.count, index < 256, ProcessInfo.processInfo.systemUptime < deadline {
+                let (element, parentRegion) = queue[index]
+                index += 1
+                let subrole = string(element, kAXSubroleAttribute)
+                if subrole == "AXNotificationCenterBanner" || subrole == "AXNotificationCenterAlert" {
+                    banners.append((element, parentRegion))
+                    continue
+                }
+                let region = string(element, kAXRoleAttribute) == kAXScrollAreaRole ? index : parentRegion
+                if NotificationDelivery.isHistoryMarker(subrole) ||
+                    NotificationDelivery.isHistoryMarker(string(element, kAXIdentifierAttribute)) {
+                    historyRegions.insert(region)
+                }
+                for child in children(element).prefix(max(0, 257 - queue.count)) {
+                    queue.append((child, region))
+                }
+            }
+            // An incomplete pass cannot reliably distinguish a list from a banner.
+            guard index == queue.count else { continue }
+            for (banner, region) in banners {
+                let identifier = string(banner, kAXIdentifierAttribute)
+                let key = UUID(uuidString: identifier)?.hashValue ?? CFHash(banner).hashValue
+                guard delivery.shouldRead(key, baseline: baseline, region: region, historyRegions: historyRegions),
+                      let notice = notice(from: banner) else { continue }
+                delivery.remember(key)
+                onNotice?(notice)
             }
         }
-        return result
     }
 
     private func notice(from banner: AXUIElement) -> IslandNotice? {
@@ -188,7 +207,7 @@ final class NotificationMonitor {
         application = nil
         if let workspaceObserver { NSWorkspace.shared.notificationCenter.removeObserver(workspaceObserver) }
         workspaceObserver = nil
-        visible.removeAll()
+        delivery = NotificationDelivery()
         onNotice = nil
     }
 }
