@@ -1,6 +1,6 @@
 # 개발 안내
 
-MacCore는 Apple Silicon Mac을 위한 SwiftUI + AppKit 앱입니다. 사용자용 소개·설치·제한 사항은 [README](../README.md)를 참고하세요.
+MacCore는 Apple Silicon Mac을 위한 SwiftUI + AppKit 앱입니다. [주요 기능](../README.md)과 [설치 및 사용법](USAGE.md)을 참고하세요.
 
 ## 실행과 서명
 
